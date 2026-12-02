@@ -78,6 +78,12 @@ Agent Fan Club usage, for example `AFC 5h 42% · 7d 12%`. Run `/afc` for reset
 times and in-flight reservations. The server part exposes this through the
 `agentfanclub.usage` RPC method, so the TUI never handles the raw API key.
 
+To hide or show the footer indicator, run "Agent Fan Club: toggle usage footer"
+from the command palette or `/afc-footer`. The choice applies immediately and is
+saved in OpenCode's plugin storage, so it persists across restarts. Setting
+`AGENTFANCLUB_USAGE_FOOTER=0` (also `false`, `off` or `no`) in OpenCode's
+environment hides the footer regardless of the saved choice.
+
 Usage refreshes after credential changes and completed sessions, with a
 five-minute periodic refresh. It reads `GET /api/usage/limits`; dollar limits are
 not exposed.

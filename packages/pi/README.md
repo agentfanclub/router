@@ -41,6 +41,15 @@ full breakdown, including reset times and in-flight reservations. The extension
 reads usage from `GET /api/usage/limits` with the saved API key; dollar limits are
 not exposed.
 
+Run `/afc footer off` to hide the footer indicator and `/afc footer on` to show it
+again (`/afc footer toggle` flips it; plain `/afc footer` opens a picker). The
+change applies immediately and is saved to
+`$XDG_CONFIG_HOME/agentfanclub/settings.json` (default
+`~/.config/agentfanclub/settings.json`), so it carries over to new sessions in
+both Pi and Oh My Pi. Setting `AGENTFANCLUB_USAGE_FOOTER=0` (also `false`, `off`
+or `no`) in the client's environment hides the footer regardless of the saved
+choice. `/afc` still works with the footer hidden.
+
 For local development, run the API and web app, apply the D1 migrations, and set
 `BETTER_AUTH_URL` in the API's `.dev.vars` to the web origin. Point the extension
 at the API origin when starting the client:

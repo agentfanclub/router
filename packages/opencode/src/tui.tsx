@@ -16,6 +16,12 @@ function failure(cause: unknown): RpcFailure | undefined {
     : undefined;
 }
 
+/** AGENTFANCLUB_USAGE_FOOTER=0/false/off/no hides the footer regardless of the saved toggle. */
+function footerAllowedByEnv(env: Record<string, string | undefined> = process.env): boolean {
+  const value = env.AGENTFANCLUB_USAGE_FOOTER?.trim().toLowerCase();
+  return !(value === "0" || value === "false" || value === "off" || value === "no");
+}
+
 export default Plugin.define({
   id: "agentfanclub.tui",
   async setup(context) {
@@ -23,6 +29,10 @@ export default Plugin.define({
     const [error, setError] = createSignal<string | null>(null);
     let inFlight: Promise<void> | undefined;
     let disposed = false;
+    const envAllowsFooter = footerAllowedByEnv();
+    const [settings, updateSettings] = context.storage.store("agentfanclub.settings", {
+      initial: { usageFooter: true },
+    });
 
     async function refresh(): Promise<void> {
       if (inFlight) return inFlight;
@@ -56,7 +66,7 @@ export default Plugin.define({
     }
 
     const status = () => (
-      <Show when={usage()} keyed>
+      <Show when={envAllowsFooter && settings.usageFooter && usage()} keyed>
         {(current: PublicUsage) => (
           <text fg={severityColor(current)}>{formatCompact(current)}</text>
         )}
@@ -97,6 +107,23 @@ export default Plugin.define({
           context.ui.dialog.alert({
             title: "Agent Fan Club usage",
             message: formatDetails(current).replace("Agent Fan Club usage\n\n", ""),
+          });
+        },
+      }, {
+        id: "agentfanclub.footer",
+        title: "Agent Fan Club: toggle usage footer",
+        group: "Agent Fan Club",
+        palette: true,
+        slash: { name: "afc-footer" },
+        run: async () => {
+          const next = !settings.usageFooter;
+          await updateSettings((draft) => { draft.usageFooter = next; });
+          context.ui.toast.show({
+            title: "Agent Fan Club",
+            message: next && !envAllowsFooter
+              ? "Usage footer is on, but AGENTFANCLUB_USAGE_FOOTER keeps it hidden."
+              : `Usage footer ${next ? "shown" : "hidden"}.`,
+            variant: "info",
           });
         },
       }],

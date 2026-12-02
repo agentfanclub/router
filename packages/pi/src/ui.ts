@@ -1,8 +1,19 @@
+import { loadFooterSetting, saveFooterSetting } from "./settings";
 import { formatCompact, formatDetails, usageSeverity, type PublicUsage } from "./usage";
 
 export const PROVIDER_ID = "agentfanclub";
 const STATUS_KEY = "agentfanclub-usage";
 const REFRESH_MS = 5 * 60_000;
+
+/**
+ * The footer usage indicator is on by default and toggled with `/afc footer`.
+ * Setting AGENTFANCLUB_USAGE_FOOTER to "0", "false", "off" or "no" hides it
+ * regardless of the saved choice; `/afc` keeps working either way.
+ */
+export function footerEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  const value = env.AGENTFANCLUB_USAGE_FOOTER?.trim().toLowerCase();
+  return !(value === "0" || value === "false" || value === "off" || value === "no");
+}
 
 type UiTheme = {
   fg?(color: string, text: string): string;
@@ -26,6 +37,7 @@ export interface UsageContext {
     theme?: UiTheme;
     setStatus(key: string, text: string | undefined): void;
     notify(message: string, type?: "info" | "warning" | "error"): void;
+    select(title: string, options: string[]): Promise<string | undefined>;
     custom<T>(
       factory: (tui: unknown, theme: UiTheme, keybindings: unknown, done: (value: T) => void) => Pane,
       options?: {
@@ -40,6 +52,7 @@ export interface UsageApi {
   on(event: string, handler: (event: unknown, ctx: UsageContext) => unknown): unknown;
   registerCommand(name: string, options: {
     description?: string;
+    getArgumentCompletions?: (prefix: string) => { value: string; label: string; description?: string }[] | null;
     handler: (args: string, ctx: UsageContext) => Promise<void> | void;
   }): void;
 }
@@ -80,7 +93,15 @@ class UsagePanel implements Pane {
   invalidate(): void { }
 }
 
+const FOOTER_COMPLETIONS = [
+  { value: "footer on", label: "footer on", description: "Show usage in the footer" },
+  { value: "footer off", label: "footer off", description: "Hide usage from the footer" },
+  { value: "footer toggle", label: "footer toggle", description: "Toggle the footer usage indicator" },
+];
+
 export function installUsageUI(pi: UsageApi, fetchUsage: FetchUsage): UsageUi {
+  const envAllowsFooter = footerEnabled();
+  let footerSetting = loadFooterSetting() ?? true;
   let current: PublicUsage | null = null;
   let lastError: string | undefined;
   let inFlight: Promise<PublicUsage | null> | undefined;
@@ -90,7 +111,7 @@ export function installUsageUI(pi: UsageApi, fetchUsage: FetchUsage): UsageUi {
 
   function applyStatus(ctx: UsageContext): void {
     if (!ctx.hasUI) return;
-    if (!current || ctx.model?.provider !== PROVIDER_ID) {
+    if (!envAllowsFooter || !footerSetting || !current || ctx.model?.provider !== PROVIDER_ID) {
       ctx.ui.setStatus(STATUS_KEY, undefined);
       return;
     }
@@ -157,6 +178,7 @@ export function installUsageUI(pi: UsageApi, fetchUsage: FetchUsage): UsageUi {
   }
 
   pi.on("session_start", (_event, ctx) => {
+    footerSetting = loadFooterSetting() ?? true;
     void refresh(ctx);
     startTimer(ctx);
   });
@@ -175,9 +197,53 @@ export function installUsageUI(pi: UsageApi, fetchUsage: FetchUsage): UsageUi {
     stopTimer();
   });
 
+  async function setFooter(arg: string, ctx: UsageContext): Promise<void> {
+    let next: boolean | undefined;
+    if (arg === "on" || arg === "show") next = true;
+    else if (arg === "off" || arg === "hide") next = false;
+    else if (arg === "toggle") next = !footerSetting;
+    else if (arg === "" && ctx.hasUI) {
+      const choice = await ctx.ui.select("Agent Fan Club usage footer", ["Show", "Hide"]);
+      if (choice === undefined) return;
+      next = choice === "Show";
+    } else if (arg !== "") {
+      ctx.ui.notify("Usage: /afc footer on|off|toggle", "warning");
+      return;
+    }
+
+    if (next !== undefined) {
+      footerSetting = next;
+      try {
+        saveFooterSetting(next);
+      } catch (error) {
+        ctx.ui.notify(`Couldn't save the footer setting: ${error instanceof Error ? error.message : String(error)}`, "warning");
+      }
+      applyStatus(ctx);
+      if (next && !current) void refresh(ctx);
+    }
+
+    const state = footerSetting ? "shown" : "hidden";
+    ctx.ui.notify(
+      footerSetting && !envAllowsFooter
+        ? "Usage footer is on, but AGENTFANCLUB_USAGE_FOOTER keeps it hidden."
+        : `Usage footer ${state}.`,
+      "info",
+    );
+  }
+
   pi.registerCommand("afc", {
-    description: "Show Agent Fan Club usage limits",
-    handler: async (_args, ctx) => {
+    description: "Show Agent Fan Club usage limits (/afc footer on|off to toggle the footer)",
+    getArgumentCompletions: (prefix) => {
+      const items = FOOTER_COMPLETIONS.filter((item) => item.value.startsWith(prefix.trimStart()));
+      return items.length ? items : null;
+    },
+    handler: async (args, ctx) => {
+      const [sub, ...rest] = args.trim().toLowerCase().split(/\s+/);
+      if (sub === "footer") {
+        await setFooter(rest.join(" "), ctx);
+        return;
+      }
+
       const usage = await refresh(ctx, true);
       if (!usage) return;
 

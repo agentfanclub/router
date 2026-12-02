@@ -9,6 +9,8 @@ import subprocess
 from datetime import datetime, timezone
 
 api = Path(__file__).resolve().parents[1] / "apps/api"
+# router-db, the DB binding in apps/api/cloudflare.config.ts. cf d1 commands take the database ID.
+database_id = "138dd66b-9f20-4040-b9be-aff881f951dd"
 for port in (3000, 8787):
     try:
         connection = socket.create_connection(("localhost", port), timeout=1)
@@ -17,13 +19,13 @@ for port in (3000, 8787):
     connection.close()
     raise SystemExit(f"Stop the dev server on port {port} before cloning production.")
 
-snapshot = api / ".wrangler/snapshots" / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+snapshot = api / ".cloudflare/snapshots" / datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
 snapshot.mkdir(parents=True, mode=0o700)
 
 
 def query(sql):
     result = subprocess.run(
-        ["bunx", "--no-install", "wrangler", "d1", "execute", "DB", "--remote", "--json", "--command", sql],
+        ["bunx", "--no-install", "cf", "d1", "query", database_id, "--sql", sql],
         cwd=api, capture_output=True, text=True, check=True,
     )
     return json.loads(result.stdout)
@@ -37,8 +39,8 @@ if len(data) != len(tables) or any(not result.get("success") for result in data)
     raise SystemExit("Production query was incomplete. Local data was not changed.")
 
 # Initialize the local D1 file if this is a fresh checkout.
-subprocess.run(["bunx", "--no-install", "wrangler", "d1", "execute", "DB", "--local", "--command", "SELECT 1"], cwd=api, check=True, stdout=subprocess.DEVNULL)
-state = api / ".wrangler/state"
+subprocess.run(["bunx", "--no-install", "cf", "d1", "raw", database_id, "--local", "--sql", "SELECT 1"], cwd=api, check=True, stdout=subprocess.DEVNULL)
+state = api / ".cloudflare/state"
 shutil.copytree(state, snapshot / "local-state")
 local_files = [p for p in (state / "v3/d1/miniflare-D1DatabaseObject").glob("*.sqlite") if p.name != "metadata.sqlite"]
 if len(local_files) != 1:

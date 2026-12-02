@@ -10,7 +10,7 @@
       "dependsOn": ["^build"],
       "inputs": ["$TURBO_DEFAULT$", ".env*", ".dev.vars*", "!src/routeTree.gen.ts"],
       "env": ["CLOUDFLARE_ENV", "VITE_*"],
-      "outputs": ["dist/**"]
+      "outputs": [".cloudflare/output/**", ".cloudflare/types/**"]
     },
     "typecheck": {
       "dependsOn": ["build"],

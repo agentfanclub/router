@@ -4,6 +4,15 @@ export const PROVIDER_ID = "agentfanclub";
 const STATUS_KEY = "agentfanclub-usage";
 const REFRESH_MS = 5 * 60_000;
 
+/**
+ * The footer usage indicator is on by default. Set AGENTFANCLUB_USAGE_FOOTER to
+ * "0", "false", "off" or "no" to hide it; `/afc` keeps working either way.
+ */
+export function footerEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  const value = env.AGENTFANCLUB_USAGE_FOOTER?.trim().toLowerCase();
+  return !(value === "0" || value === "false" || value === "off" || value === "no");
+}
+
 type UiTheme = {
   fg?(color: string, text: string): string;
   bold?(text: string): string;
@@ -81,6 +90,7 @@ class UsagePanel implements Pane {
 }
 
 export function installUsageUI(pi: UsageApi, fetchUsage: FetchUsage): UsageUi {
+  const showFooter = footerEnabled();
   let current: PublicUsage | null = null;
   let lastError: string | undefined;
   let inFlight: Promise<PublicUsage | null> | undefined;
@@ -90,7 +100,7 @@ export function installUsageUI(pi: UsageApi, fetchUsage: FetchUsage): UsageUi {
 
   function applyStatus(ctx: UsageContext): void {
     if (!ctx.hasUI) return;
-    if (!current || ctx.model?.provider !== PROVIDER_ID) {
+    if (!showFooter || !current || ctx.model?.provider !== PROVIDER_ID) {
       ctx.ui.setStatus(STATUS_KEY, undefined);
       return;
     }

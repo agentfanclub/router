@@ -41,6 +41,10 @@ full breakdown, including reset times and in-flight reservations. The extension
 reads usage from `GET /api/usage/limits` with the saved API key; dollar limits are
 not exposed.
 
+To hide the footer indicator, set `AGENTFANCLUB_USAGE_FOOTER=0` (also accepts
+`false`, `off` or `no`) in the environment that starts the client. `/afc` still
+works with the footer hidden.
+
 For local development, run the API and web app, apply the D1 migrations, and set
 `BETTER_AUTH_URL` in the API's `.dev.vars` to the web origin. Point the extension
 at the API origin when starting the client:

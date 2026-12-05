@@ -31,9 +31,10 @@ the locally saved credential. The key does not expire and needs no token refresh
 
 The extension fetches `/api/models` with the saved credential and uses the host's
 OpenAI Chat Completions transport at `/inference/v1`. Model discovery refreshes
-through each client's native discovery hook. Names, limits, modalities, reasoning
-support, and costs per million tokens come from the API catalog. Cache reads use
-the input price, and cache writes cost zero.
+through each client's native discovery hook and caches the catalog locally, so
+the saved default model still resolves when the client starts offline. Names,
+limits, modalities, reasoning support, and costs per million tokens come from the
+API catalog. Cache reads use the input price, and cache writes cost zero.
 
 While an Agent Fan Club model is selected, the footer shows the current five-hour
 and weekly allowance usage, for example `AFC 5h 42% · 7d 12%`. Run `/afc` for the

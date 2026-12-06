@@ -35,6 +35,18 @@ through each client's native discovery hook. Names, limits, modalities, reasonin
 support, and costs per million tokens come from the API catalog. Cache reads use
 the input price, and cache writes cost zero.
 
+Agent Fan Club models can be the default for new sessions. In Pi, each successful
+catalog fetch is saved through Pi's own model store (`models-store.json` in the
+Pi agent directory) and restored before Pi picks the session's model, so a saved
+`agentfanclub/...` default resolves immediately from the second launch on, even
+offline. On the first launch after installing or signing in there is no saved
+catalog yet, so Pi starts on another provider's model; once the background catalog
+refresh finishes in interactive or RPC mode, the extension switches the new session
+to your default unless you have already picked a model, sent a message, or started
+Pi with `--model`, `--provider` or `--models`. Print mode (`pi -p`) does not
+refresh catalogs, so run Pi interactively once first. Oh My Pi caches discovered
+models itself and waits for discovery before falling back, so it needs none of this.
+
 While an Agent Fan Club model is selected, the footer shows the current five-hour
 and weekly allowance usage, for example `AFC 5h 42% · 7d 12%`. Run `/afc` for the
 full breakdown, including reset times and in-flight reservations. The extension

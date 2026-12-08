@@ -3,8 +3,8 @@
   "extends": ["//"],
   "tasks": {
     "build": {
-      "dependsOn": ["^build", "@router/api#build"],
-      "outputs": ["dist/**", ".wrangler/deploy/config.json", "src/routeTree.gen.ts"]
+      "dependsOn": ["^build"],
+      "outputs": [".cloudflare/output/**", ".cloudflare/types/**", "src/routeTree.gen.ts"]
     }
   }
 }

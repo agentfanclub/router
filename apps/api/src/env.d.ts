@@ -23,10 +23,14 @@ export interface ApiEnv extends Secrets {
   RESEND_FROM_EMAIL: string;
 }
 
-// Wrangler generates bindings, but secrets need explicit declarations.
+// cf generates Env (secrets included) from cloudflare.config.ts. It types a
+// Durable Object binding declared by Worker name as an untyped namespace, so
+// narrow USER_USAGE to its class here.
 declare global {
   namespace Cloudflare {
-    interface Env extends Secrets {}
+    interface Env {
+      USER_USAGE: DurableObjectNamespace<UserUsage>;
+    }
   }
 
   interface Env extends Cloudflare.Env {}

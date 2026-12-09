@@ -15,6 +15,11 @@ export function modelColor(model: string): string {
   return modelColors[model] ?? "#a185f7";
 }
 
+// Smallest drawn segment, including its 2px white divider, so a model with a
+// sliver of usage still shows a visible block of its color. Flex growth keeps
+// the remaining segments proportional to each other within the bar.
+const minSegmentPx = 6;
+
 // Money units chart coins (dollars): what users were charged, or what
 // upstreams charged the club.
 export type ChartUnit = "tokens" | "charge" | "cost";
@@ -120,11 +125,11 @@ export function DailyUsage({ history, models, days, onDaysChange, unit = "tokens
                   <div className="relative flex h-full items-end gap-1 sm:gap-2">
                     {data.map((point, dayIndex) => (
                       <div key={point.day} className="group flex h-full min-w-0 flex-1 items-end">
-                        <div className="flex w-full flex-col-reverse overflow-hidden rounded-t-[2px]" style={{ height: `${point.total / scaleMax * 100}%` }}>
+                        <div className="flex w-full flex-col-reverse overflow-hidden rounded-t-[2px]" style={{ height: `${point.total / scaleMax * 100}%`, minHeight: point.total > 0 ? point.counts.filter((count) => count > 0).length * minSegmentPx : 0 }}>
                           {point.counts.map((count, modelIndex) => count > 0 && (
                             <div key={models[modelIndex]} tabIndex={0}
-                              className="shrink-0 border-t-2 border-white last:border-t-0 focus-visible:brightness-110"
-                              style={{ height: `${count / point.total * 100}%`, background: modelColor(models[modelIndex]) }}
+                              className="basis-0 border-t-2 border-white last:border-t-0 focus-visible:brightness-110"
+                              style={{ flexGrow: count / point.total, minHeight: minSegmentPx, background: modelColor(models[modelIndex]) }}
                               aria-label={`${models[modelIndex]} · ${point.label}: ${formatValue(count)} ${unitLabel}`}
                               aria-describedby={tooltip?.dayIndex === dayIndex && tooltip.modelIndex === modelIndex ? tooltipId : undefined}
                               onPointerEnter={(event) => showTooltip({ dayIndex, modelIndex, clientX: event.clientX, clientY: event.clientY })}

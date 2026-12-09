@@ -34,7 +34,7 @@ function addUsage(userId: string, model: string, tokens: number) {
 }
 
 test("empty lifetime totals and empty user page", async () => {
-  expect(await lifetimeUsage(d1)).toEqual({ requests: 0, sessions: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, clubChargeMicro: 0, personalChargeMicro: 0, costMicro: 0 });
+  expect(await lifetimeUsage(d1)).toEqual({ requests: 0, sessions: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, clubChargeMicro: 0, personalChargeMicro: 0, costMicro: 0, estimatedCostMicro: 0 });
   expect(await adminUsers(d1, 0)).toEqual({ users: [], page: 0, hasMore: false });
 });
 
@@ -44,7 +44,7 @@ test("lifetime totals combine models and users without counting cached input twi
   addUsage("a", "lumen-model", 100);
   addUsage("a", "sarvam-model", 200);
   addUsage("b", "lumen-model", 50);
-  expect(await lifetimeUsage(d1)).toEqual({ requests: 6, sessions: 3, inputTokens: 320, outputTokens: 30, totalTokens: 350, clubChargeMicro: 300, personalChargeMicro: 150, costMicro: 210 });
+  expect(await lifetimeUsage(d1)).toEqual({ requests: 6, sessions: 3, inputTokens: 320, outputTokens: 30, totalTokens: 350, clubChargeMicro: 300, personalChargeMicro: 150, costMicro: 210, estimatedCostMicro: 0 });
   const page = await adminUsers(d1, 0);
   expect(page.users.map((row) => [row.id, row.totalTokens])).toEqual([["a", 300], ["b", 50]]);
   expect(page.users[0]).toMatchObject({ requests: 4, sessions: 2, clubChargeMicro: 200, personalChargeMicro: 100, costMicro: 140 });

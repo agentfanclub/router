@@ -22,6 +22,12 @@ export interface LifetimeUsage {
   sessions: number;
 }
 
+// Router-wide lifetime totals. `estimatedCostMicro` is the part of
+// `costMicro` estimated for requests without reported usage.
+export interface AdminLifetimeUsage extends LifetimeUsage {
+  estimatedCostMicro: number;
+}
+
 export type AdminUser = Pick<typeof user.$inferSelect, "id" | "name" | "email" | "role"> & LifetimeUsage & {
   fiveHourMicro: number | null;
   weeklyMicro: number | null;
@@ -37,7 +43,7 @@ export const ADMIN_PAGE_SIZE = 20;
 
 // Lifetime reads use the compact totals, never request logs. Cached input is
 // already included in input_tokens and must not be added again.
-export async function lifetimeUsage(d1: D1Database): Promise<LifetimeUsage> {
+export async function lifetimeUsage(d1: D1Database): Promise<AdminLifetimeUsage> {
   const { results } = await d1.prepare(`
     SELECT COALESCE(SUM(requests), 0) AS requests,
       COALESCE(SUM(input_tokens), 0) AS inputTokens,
@@ -46,9 +52,10 @@ export async function lifetimeUsage(d1: D1Database): Promise<LifetimeUsage> {
       COALESCE(SUM(club_charge_micro), 0) AS clubChargeMicro,
       COALESCE(SUM(personal_charge_micro), 0) AS personalChargeMicro,
       COALESCE(SUM(cost_micro), 0) AS costMicro,
+      COALESCE(SUM(estimated_cost_micro), 0) AS estimatedCostMicro,
       COALESCE(SUM(sessions), 0) AS sessions
     FROM usage_total
-  `).all<LifetimeUsage>();
+  `).all<AdminLifetimeUsage>();
   return results[0]!;
 }
 
@@ -102,8 +109,10 @@ export interface TokenLeaderboard {
 // what upstreams charged the club. Days are Central calendar days.
 export interface AdminUsage {
   days: number;
-  perModel: { model: string; requests: number; inputTokens: number; outputTokens: number; chargeMicro: number; costMicro: number }[];
-  history: { day: string; model: string; tokens: number; chargeMicro: number; costMicro: number }[];
+  // `estimatedCostMicro` is the part of `costMicro` estimated for requests
+  // the upstream never reported usage for (failed or interrupted).
+  perModel: { model: string; requests: number; inputTokens: number; outputTokens: number; chargeMicro: number; costMicro: number; estimatedCostMicro: number }[];
+  history: { day: string; model: string; tokens: number; chargeMicro: number; costMicro: number; estimatedCostMicro: number }[];
   // Central time's current UTC offset in minutes east, for laying out the chart's days.
   tzOffset: number;
 }
@@ -170,19 +179,21 @@ export const adminRoutes = Layer.mergeAll(
     const history = new Map<string, AdminUsage["history"][number]>();
     for (const row of rows) {
       const charge = row.clubChargeMicro + row.personalChargeMicro;
-      const model = perModel.get(row.model) ?? { model: row.model, requests: 0, inputTokens: 0, outputTokens: 0, chargeMicro: 0, costMicro: 0 };
+      const model = perModel.get(row.model) ?? { model: row.model, requests: 0, inputTokens: 0, outputTokens: 0, chargeMicro: 0, costMicro: 0, estimatedCostMicro: 0 };
       model.requests += row.requests;
       model.inputTokens += row.inputTokens;
       model.outputTokens += row.outputTokens;
       model.chargeMicro += charge;
       model.costMicro += row.costMicro;
+      model.estimatedCostMicro += row.estimatedCostMicro;
       perModel.set(row.model, model);
       // Input tokens already include cached tokens.
       const key = `${row.day}\u0000${row.model}`;
-      const point = history.get(key) ?? { day: row.day, model: row.model, tokens: 0, chargeMicro: 0, costMicro: 0 };
+      const point = history.get(key) ?? { day: row.day, model: row.model, tokens: 0, chargeMicro: 0, costMicro: 0, estimatedCostMicro: 0 };
       point.tokens += row.inputTokens + row.outputTokens;
       point.chargeMicro += charge;
       point.costMicro += row.costMicro;
+      point.estimatedCostMicro += row.estimatedCostMicro;
       history.set(key, point);
     }
 

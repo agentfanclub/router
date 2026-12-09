@@ -63,6 +63,26 @@ describe("lifetime totals", () => {
     expect(totals()).toMatchObject([{ requests: 1, club_charge_micro: 0, personal_charge_micro: 900, cost_micro: 0 }]);
   });
 
+  test("estimated upstream cost is tracked separately and replaced on re-write", async () => {
+    await write(pending());
+    await write(pending({ status: "error", costMicro: 700, estimated: true }));
+    await write(settled({ id: "req-2" }));
+    expect(totals()).toMatchObject([{ requests: 2, club_charge_micro: 900, cost_micro: 1300, estimated_cost_micro: 700 }]);
+    await write(settled());
+    expect(totals()).toMatchObject([{ requests: 2, club_charge_micro: 1800, cost_micro: 1200, estimated_cost_micro: 0 }]);
+  });
+
+  test("the daily rollup keeps the estimated part of cost", async () => {
+    await write(settled());
+    await write(pending({ id: "req-2", status: "aborted", costMicro: 300, estimated: true }));
+    const now = Date.parse("2026-11-09T06:15:00Z");
+    const [before] = await dailyUsage(d1, { since: "2026-10-30" });
+    await d1.batch(rollUpStatements(d1, now).statements);
+    const [after] = await dailyUsage(d1, { since: "2026-10-30" });
+    expect(before).toMatchObject({ costMicro: 900, estimatedCostMicro: 300 });
+    expect(after).toEqual(before!);
+  });
+
   test("a session counts once across requests", async () => {
     await write(settled());
     await write(settled({ id: "req-2" }));
@@ -117,8 +137,8 @@ describe("daily rollup", () => {
 
     expect(sqlite.query(`SELECT id FROM usage_log ORDER BY id`).all()).toEqual([{ id: "d" }, { id: "e" }]);
     expect(sqlite.query(`SELECT * FROM usage_daily ORDER BY model`).all()).toEqual([
-      { user_id: "u1", day: "2026-11-01", model: "deepseek-v4-flash", requests: 1, sessions: 0, input_tokens: 100, output_tokens: 50, cached_tokens: 10, club_charge_micro: 0, personal_charge_micro: 900, cost_micro: 0 },
-      { user_id: "u1", day: "2026-11-01", model: "glm-5.3", requests: 2, sessions: 1, input_tokens: 200, output_tokens: 100, cached_tokens: 20, club_charge_micro: 1800, personal_charge_micro: 0, cost_micro: 1200 },
+      { user_id: "u1", day: "2026-11-01", model: "deepseek-v4-flash", requests: 1, sessions: 0, input_tokens: 100, output_tokens: 50, cached_tokens: 10, club_charge_micro: 0, personal_charge_micro: 900, cost_micro: 0, estimated_cost_micro: 0 },
+      { user_id: "u1", day: "2026-11-01", model: "glm-5.3", requests: 2, sessions: 1, input_tokens: 200, output_tokens: 100, cached_tokens: 20, club_charge_micro: 1800, personal_charge_micro: 0, cost_micro: 1200, estimated_cost_micro: 0 },
     ]);
     // Lifetime totals are independent of the rollup.
     expect(totals()).toEqual(before);

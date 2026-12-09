@@ -1,7 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
 import { getRequestHeaders, setResponseHeader } from "@tanstack/react-start/server";
 import { env } from "cloudflare:workers";
-import type { AdminUsers, LifetimeUsage, LumenUsage, TokenLeaderboard } from "../../../api/src/routes/admin";
+import type { AdminLifetimeUsage, AdminUsers, LumenUsage, TokenLeaderboard } from "../../../api/src/routes/admin";
 
 export const listUsers = createServerFn({ method: "GET" })
   .validator((data: { page: number }) => data)
@@ -20,7 +20,7 @@ export const getLifetimeUsage = createServerFn({ method: "GET" }).handler(async 
     headers: getRequestHeaders(),
   });
   if (!response.ok) throw new Error("Couldn't load lifetime usage. Try again.");
-  return response.json<LifetimeUsage>();
+  return response.json<AdminLifetimeUsage>();
 });
 
 export const getTokenLeaderboard = createServerFn({ method: "GET" })

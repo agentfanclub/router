@@ -113,6 +113,8 @@ export const usageTotal = sqliteTable("usage_total", {
   clubChargeMicro: integer("club_charge_micro").notNull(),
   personalChargeMicro: integer("personal_charge_micro").notNull(),
   costMicro: integer("cost_micro").notNull(),
+  // The part of cost_micro estimated for requests without reported usage.
+  estimatedCostMicro: integer("estimated_cost_micro").notNull().default(0),
 }, (table) => [primaryKey({ columns: [table.userId, table.model] })]);
 
 // Daily totals of usage logs older than the raw retention window, per user,
@@ -131,6 +133,8 @@ export const usageDaily = sqliteTable("usage_daily", {
   clubChargeMicro: integer("club_charge_micro").notNull(),
   personalChargeMicro: integer("personal_charge_micro").notNull(),
   costMicro: integer("cost_micro").notNull(),
+  // The part of cost_micro estimated for requests without reported usage.
+  estimatedCostMicro: integer("estimated_cost_micro").notNull().default(0),
 }, (table) => [
   primaryKey({ columns: [table.userId, table.day, table.model] }),
   index("usage_daily_day_idx").on(table.day),

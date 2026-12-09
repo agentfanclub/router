@@ -46,6 +46,10 @@ export interface SettleInput {
   // Ignored when usage is unknown.
   chargeMicro: number;
   costMicro: number;
+  // The club's estimated cost when usage is unknown, for a request the
+  // upstream may still bill. Recorded as upstream cost only: the user is not
+  // charged for it.
+  estimatedCostMicro?: number;
   status: "ok" | "error" | "aborted";
   durationMs: number;
   limits: UsageLimits;
@@ -230,13 +234,14 @@ export class UserUsage extends DurableObject<ApiEnv> {
       record.upstream = input.route;
       record.billed = input.route === "byok" ? "personal" : "club";
       record.chargeMicro = input.usage === null ? 0 : input.chargeMicro;
-      record.costMicro = input.usage === null ? 0 : input.costMicro;
+      record.costMicro = input.usage === null ? input.estimatedCostMicro ?? 0 : input.costMicro;
       record.inputTokens = input.usage?.inputTokens ?? null;
       record.outputTokens = input.usage?.outputTokens ?? null;
       record.cachedTokens = input.usage?.cachedTokens ?? null;
       record.status = input.status;
-      // Unknown usage on a non-error response is recorded at zero cost.
-      record.estimated = input.usage === null && input.status !== "error";
+      // Unknown usage is never charged to the user. Its upstream cost is an
+      // estimate, zero when the upstream likely did no billable work.
+      record.estimated = input.usage === null && (input.status !== "error" || record.costMicro > 0);
       record.durationMs = input.durationMs;
       const charge = record.billed === "club" ? record.chargeMicro : 0;
       this.ctx.storage.transactionSync(() => {

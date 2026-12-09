@@ -57,6 +57,24 @@ export function estimateCostMicro(
   return Math.round(inputEstimateTokens * price.input + maxOutputTokens * price.output);
 }
 
+// Rough token count for request content (messages, tools) when the upstream
+// never reported usage. About four characters per token. Inline data URLs
+// (images, files) are skipped: their base64 size says nothing about tokens.
+export function estimateTokens(value: unknown): number {
+  let chars = 0;
+  const walk = (node: unknown): void => {
+    if (typeof node === "string") {
+      if (!node.startsWith("data:")) chars += node.length;
+    } else if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+    } else if (node && typeof node === "object") {
+      for (const item of Object.values(node)) walk(item);
+    }
+  };
+  walk(value);
+  return Math.ceil(chars / 4);
+}
+
 function numberField(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }

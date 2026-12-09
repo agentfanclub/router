@@ -22,7 +22,7 @@ export type UsageRecord = Omit<typeof usageLog.$inferSelect, "createdAt"> & { cr
 export function usageWriteStatements(d1: D1Database, record: UsageRecord): D1PreparedStatement[] {
   const total = d1.prepare(`
     INSERT INTO usage_total (user_id, model, requests, sessions, input_tokens, output_tokens, cached_tokens,
-      club_charge_micro, personal_charge_micro, cost_micro)
+      club_charge_micro, personal_charge_micro, cost_micro, estimated_cost_micro)
     SELECT ?1, ?2,
       CASE WHEN old.id IS NULL THEN 1 ELSE 0 END,
       -- A session counts once, when the first of its requests is logged.
@@ -33,7 +33,8 @@ export function usageWriteStatements(d1: D1Database, record: UsageRecord): D1Pre
       ?7 - COALESCE(old.cached_tokens, 0),
       CASE WHEN ?3 = 'club' THEN ?8 ELSE 0 END - CASE WHEN old.billed = 'club' THEN old.charge_micro ELSE 0 END,
       CASE WHEN ?3 = 'personal' THEN ?8 ELSE 0 END - CASE WHEN old.billed = 'personal' THEN old.charge_micro ELSE 0 END,
-      ?9 - COALESCE(old.cost_micro, 0)
+      ?9 - COALESCE(old.cost_micro, 0),
+      CASE WHEN ?11 THEN ?9 ELSE 0 END - CASE WHEN old.estimated THEN old.cost_micro ELSE 0 END
     FROM (SELECT 1) LEFT JOIN usage_log AS old ON old.id = ?10
     WHERE true
     ON CONFLICT (user_id, model) DO UPDATE SET
@@ -44,11 +45,12 @@ export function usageWriteStatements(d1: D1Database, record: UsageRecord): D1Pre
       cached_tokens = cached_tokens + excluded.cached_tokens,
       club_charge_micro = club_charge_micro + excluded.club_charge_micro,
       personal_charge_micro = personal_charge_micro + excluded.personal_charge_micro,
-      cost_micro = cost_micro + excluded.cost_micro
+      cost_micro = cost_micro + excluded.cost_micro,
+      estimated_cost_micro = estimated_cost_micro + excluded.estimated_cost_micro
   `).bind(
     record.userId, record.model, record.billed, record.sessionId,
     record.inputTokens ?? 0, record.outputTokens ?? 0, record.cachedTokens ?? 0,
-    record.chargeMicro, record.costMicro, record.id,
+    record.chargeMicro, record.costMicro, record.id, record.estimated ? 1 : 0,
   );
 
   const log = d1.prepare(`
@@ -80,7 +82,7 @@ function prepare(d1: D1Database, query: SQL): D1PreparedStatement {
 }
 
 const DAILY_COLUMNS = sql.raw(`user_id, day, model, requests, sessions, input_tokens, output_tokens, cached_tokens,
-  club_charge_micro, personal_charge_micro, cost_micro`);
+  club_charge_micro, personal_charge_micro, cost_micro, estimated_cost_micro`);
 
 // Logs summed into usage_daily rows. A session counts once per user and day,
 // under the model of its first request that day.
@@ -94,7 +96,8 @@ function logsByDay(filter: SQL): SQL {
       COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
       COALESCE(SUM(CASE WHEN billed = 'club' THEN charge_micro ELSE 0 END), 0) AS club_charge_micro,
       COALESCE(SUM(CASE WHEN billed = 'personal' THEN charge_micro ELSE 0 END), 0) AS personal_charge_micro,
-      COALESCE(SUM(cost_micro), 0) AS cost_micro
+      COALESCE(SUM(cost_micro), 0) AS cost_micro,
+      COALESCE(SUM(CASE WHEN estimated THEN cost_micro ELSE 0 END), 0) AS estimated_cost_micro
     FROM (
       SELECT *, ROW_NUMBER() OVER (PARTITION BY user_id, day, session_id ORDER BY created_at, id) AS session_order
       FROM (SELECT *, ${centralDaySql("created_at")} AS day FROM usage_log WHERE ${filter})
@@ -114,6 +117,8 @@ export interface DailyUsageRow {
   clubChargeMicro: number;
   personalChargeMicro: number;
   costMicro: number;
+  // The part of costMicro estimated for requests without reported usage.
+  estimatedCostMicro: number;
 }
 
 // Usage per user, Central day, and model from `since` through today, from
@@ -123,7 +128,7 @@ export async function dailyUsage(d1: D1Database, { since, userId }: { since: str
   const { results } = await prepare(d1, sql`
     SELECT user_id AS userId, day, model, requests, sessions, input_tokens AS inputTokens, output_tokens AS outputTokens,
       cached_tokens AS cachedTokens, club_charge_micro AS clubChargeMicro, personal_charge_micro AS personalChargeMicro,
-      cost_micro AS costMicro
+      cost_micro AS costMicro, estimated_cost_micro AS estimatedCostMicro
     FROM (
       SELECT ${DAILY_COLUMNS} FROM usage_daily WHERE day >= ${since}${forUser}
       UNION ALL
@@ -149,7 +154,8 @@ export function rollUpStatements(d1: D1Database, now: number): { cutoff: number;
       cached_tokens = cached_tokens + excluded.cached_tokens,
       club_charge_micro = club_charge_micro + excluded.club_charge_micro,
       personal_charge_micro = personal_charge_micro + excluded.personal_charge_micro,
-      cost_micro = cost_micro + excluded.cost_micro`);
+      cost_micro = cost_micro + excluded.cost_micro,
+      estimated_cost_micro = estimated_cost_micro + excluded.estimated_cost_micro`);
   const prune = d1.prepare("DELETE FROM usage_log WHERE created_at < ?1").bind(cutoff);
   return { cutoff, statements: [rollUp, prune] };
 }

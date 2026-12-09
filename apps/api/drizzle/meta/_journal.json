@@ -85,6 +85,13 @@
       "when": 1794353356259,
       "tag": "0011_usage_daily_by_model",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796843562932,
+      "tag": "0012_estimated_cost",
+      "breakpoints": true
     }
   ]
 }

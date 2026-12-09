@@ -15,6 +15,7 @@ import {
   computeCostMicro,
   deriveSessionId,
   estimateCostMicro,
+  estimateTokens,
   parseOpenAiUsage,
   type ParsedUsage,
   type RoutePrice,
@@ -73,6 +74,24 @@ function upstreamPrice(model: CatalogModel, route: UpstreamRoute): RoutePrice {
 function upstreamCostMicro(model: CatalogModel, route: UpstreamRoute, usage: ParsedUsage): number {
   if (route === "opencode-go" && usage.reportedCostMicro !== undefined) return usage.reportedCostMicro;
   return computeCostMicro(usage, upstreamPrice(model, route));
+}
+
+// What the club likely paid for a request the upstream never reported usage
+// for: the estimated prompt plus whatever was streamed before it ended. The
+// user's own key costs the club nothing, and OpenCode Go reports its own cost,
+// so neither is estimated.
+function estimateUnreportedCostMicro(
+  model: CatalogModel,
+  route: UpstreamRoute,
+  chat: { messages: readonly unknown[]; raw: Record<string, unknown> },
+  outputChars: number,
+): number {
+  if (route === "byok" || route === "opencode-go") return 0;
+  return computeCostMicro({
+    inputTokens: estimateTokens([chat.messages, chat.raw.tools]),
+    outputTokens: Math.ceil(outputChars / 4),
+    cachedTokens: 0,
+  }, upstreamPrice(model, route));
 }
 
 const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerRequest.HttpServerRequest) {
@@ -140,18 +159,28 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   // reads it at completion time.
   let route = decision.route;
 
-  // Only reported usage becomes spend. An interrupted response without usage
-  // has an unknown cost and is recorded as zero. Settlement runs detached so
+  // Set once an upstream answered with a response it may bill for: a success,
+  // or a server error after it may have done the work.
+  let upstreamAccepted = false;
+
+  // Only reported usage is charged to the user. A response without usage
+  // (interrupted stream, upstream error, timeout) costs the user nothing,
+  // but its likely upstream cost is still estimated and recorded so club
+  // accounting tracks what the upstream bills. Settlement runs detached so
   // it outlives the client connection, which can close as soon as it sees
   // the terminal stream event.
-  const finish = (status: Status, parsed: ParsedUsage | null): Promise<void> => {
+  const finish = (status: Status, parsed: ParsedUsage | null, outputChars = 0): Promise<void> => {
     const durationMs = Date.now() - startedAt;
-    console.info({ event: "inference_finished", ...logContext, route, status, durationMs });
+    const estimatedCostMicro = parsed === null && upstreamAccepted
+      ? estimateUnreportedCostMicro(model, route, chat, outputChars)
+      : 0;
+    console.info({ event: "inference_finished", ...logContext, route, status, durationMs, ...(estimatedCostMicro ? { estimatedCostMicro } : {}) });
     const settle = usage.settle(identity.userId, {
       requestId, route, status, durationMs,
       usage: parsed,
       chargeMicro: parsed ? computeCostMicro(parsed, price) : 0,
       costMicro: parsed ? upstreamCostMicro(model, route, parsed) : 0,
+      estimatedCostMicro,
       limits: identity.limits,
     });
     const pending = Effect.runPromise(settle.pipe(
@@ -270,6 +299,7 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   }
 
   const served = upstream;
+  upstreamAccepted = served.ok || served.status >= 500;
   const upstreamSlug = modelUpstream(model, route)?.slug;
   const publicModel = upstreamSlug !== undefined && upstreamSlug !== chat.model ? chat.model : undefined;
   const respond = (body: BodyInit | null, rewritten = false) => {

@@ -51,7 +51,7 @@
 }
 
 .models-usage-table tr {
-  grid-template-columns: minmax(180px, 1fr) 88px 112px 112px 100px 100px;
+  grid-template-columns: minmax(180px, 1fr) 88px 112px 112px 100px 100px 100px;
 }
 
 .leaderboard-table tr {

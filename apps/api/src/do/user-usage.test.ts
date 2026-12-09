@@ -151,6 +151,21 @@ describe("settlement", () => {
     });
     expect(snapshot.fiveHour.usedMicro).toBe(0);
   });
+
+  test("an estimated upstream cost is recorded without charging the user", async () => {
+    const usage = makeInstance();
+    const requestId = crypto.randomUUID();
+    await admit(usage, { requestId });
+    const snapshot = await usage.settle({
+      requestId, route: "lumen", usage: null, chargeMicro: 0, costMicro: 0, estimatedCostMicro: 7_000,
+      status: "error", durationMs: 1, limits: LIMITS,
+    });
+    expect(snapshot.fiveHour.usedMicro).toBe(0);
+    expect(snapshot.pendingMicro).toBe(0);
+    const [row] = (usage as unknown as { all: (query: string, ...params: unknown[]) => { record: string }[] })
+      .all(`SELECT record FROM requests WHERE id = ?`, requestId);
+    expect(JSON.parse(row!.record)).toMatchObject({ chargeMicro: 0, costMicro: 7_000, estimated: true, status: "error" });
+  });
 });
 
 describe("reset", () => {

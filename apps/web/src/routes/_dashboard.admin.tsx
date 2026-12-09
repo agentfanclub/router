@@ -64,6 +64,7 @@ function Page() {
     ["Club charges", formatUsdMicro(lifetime.clubChargeMicro)],
     ["Personal charges", formatUsdMicro(lifetime.personalChargeMicro)],
     ["Our cost", formatUsdMicro(lifetime.costMicro)],
+    ["Est. cost of failed requests", formatUsdMicro(lifetime.estimatedCostMicro)],
     ["Sessions", lifetime.sessions.toLocaleString("en-US")],
   ];
 
@@ -110,19 +111,20 @@ function Page() {
             />
 
             {adminResult.usage.perModel.length > 0 && (
-              <DataTable variant="models-usage" minWidth={640} caption="Charges at router prices and upstream cost per model over the selected range." className="mt-6">
+              <DataTable variant="models-usage" minWidth={720} caption="Charges at router prices and upstream cost per model over the selected range. Our cost includes the estimated cost of failed or interrupted requests, which users are not charged for." className="mt-6">
                 <TableHead>
                   <Th pad="start" className="px-5">Model</Th>
                   <Th>Requests</Th>
                   <Th>Input tokens</Th>
                   <Th>Output tokens</Th>
                   <Th>Charged</Th>
-                  <Th pad="end" className="px-5">Our cost</Th>
+                  <Th>Our cost</Th>
+                  <Th pad="end" className="px-5">Est. failed</Th>
                 </TableHead>
                 <TableBody
                   rows={adminResult.usage.perModel}
                   rowKey={(row) => row.model}
-                  columns={6}
+                  columns={7}
                   renderRow={(row) => (
                     <>
                       <Td pad="start" className="truncate px-5 text-neutral-800" title={row.model}>{row.model}</Td>
@@ -130,7 +132,8 @@ function Page() {
                       <Td className="tabular-nums">{row.inputTokens.toLocaleString("en-US")}</Td>
                       <Td className="tabular-nums">{row.outputTokens.toLocaleString("en-US")}</Td>
                       <Td className="whitespace-nowrap tabular-nums">{formatUsdMicro(row.chargeMicro)}</Td>
-                      <Td pad="end" className="whitespace-nowrap px-5 tabular-nums">{formatUsdMicro(row.costMicro)}</Td>
+                      <Td className="whitespace-nowrap tabular-nums">{formatUsdMicro(row.costMicro)}</Td>
+                      <Td pad="end" className="whitespace-nowrap px-5 tabular-nums">{formatUsdMicro(row.estimatedCostMicro)}</Td>
                     </>
                   )}
                 />

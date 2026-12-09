@@ -6,19 +6,22 @@ import { parseOpenAiUsage } from "./usage";
 export function usageCaptureTransform({ clientWantsUsage, publicModel, onFinish, onError }: {
   clientWantsUsage: boolean;
   publicModel?: string;
-  onFinish: (status: "ok" | "error" | "aborted", usage: ParsedUsage | null) => Promise<void>;
+  // `outputChars` counts the generated text forwarded so far, so a stream that
+  // ends without usage can still be costed.
+  onFinish: (status: "ok" | "error" | "aborted", usage: ParsedUsage | null, outputChars: number) => Promise<void>;
   onError: (error: unknown) => void;
 }): { transform: TransformStream<Uint8Array, Uint8Array>; finish: (status: "ok" | "error" | "aborted") => Promise<void> } {
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let buffer = "";
   let captured: ParsedUsage | null = null;
+  let outputChars = 0;
   let upstreamError = false;
   let terminalEvents = "";
   let completion: Promise<void> | undefined;
 
   const finish = (status: "ok" | "error" | "aborted") => {
-    completion ??= onFinish(upstreamError ? "error" : status, captured).catch((error) => {
+    completion ??= onFinish(upstreamError ? "error" : status, captured, outputChars).catch((error) => {
       console.error("usage finalize failed", error);
     });
     return completion;
@@ -43,6 +46,7 @@ export function usageCaptureTransform({ clientWantsUsage, publicModel, onFinish,
         // Forward non-JSON events unchanged, but still honor event: error.
       }
     }
+    if (Array.isArray(parsed.choices)) outputChars += generatedChars(parsed.choices);
     if (parsed.usage !== undefined) captured = parseOpenAiUsage(parsed.usage) ?? captured;
     if (parsed.error != null || errorEvent) {
       upstreamError = true;
@@ -94,4 +98,24 @@ export function usageCaptureTransform({ clientWantsUsage, publicModel, onFinish,
     },
   });
   return { transform, finish };
+}
+
+// Text, reasoning and tool-call arguments in a chunk's deltas.
+function generatedChars(choices: unknown[]): number {
+  let chars = 0;
+  for (const choice of choices) {
+    const delta = (choice as { delta?: Record<string, unknown> } | null)?.delta;
+    if (!delta || typeof delta !== "object") continue;
+    for (const field of ["content", "reasoning_content", "reasoning"]) {
+      const value = delta[field];
+      if (typeof value === "string") chars += value.length;
+    }
+    if (Array.isArray(delta.tool_calls)) {
+      for (const call of delta.tool_calls) {
+        const args = (call as { function?: { arguments?: unknown } } | null)?.function?.arguments;
+        if (typeof args === "string") chars += args.length;
+      }
+    }
+  }
+  return chars;
 }

@@ -214,5 +214,34 @@
     "upstreams": [
       { "provider": "lumen" }
     ]
+  },
+  "qwen4-35b-a3b": {
+    "id": "qwen4-35b-a3b",
+    "name": "Qwen4 35B A3B",
+    "attachment": true,
+    "reasoning": true,
+    "tool_call": true,
+    "limit": {
+      "context": 262144,
+      "output": 65536
+    },
+    "cost": {
+      "input": 0.05,
+      "output": 0.33,
+      "cache_read": 0.05,
+      "cache_write": 0
+    },
+    "modalities": {
+      "input": [
+        "text",
+        "image"
+      ],
+      "output": [
+        "text"
+      ]
+    },
+    "upstreams": [
+      { "provider": "lumen" }
+    ]
   }
 }

@@ -9,6 +9,8 @@ const modelColors: Record<string, string> = {
   "qwen3.8-flash": "#a185f7",
   "deepseek-v4-flash": "#00bc7d",
   "sarvam-105b": "#52cbec",
+  "inkling-2-mini": "#f4587e",
+  "qwen4-35b-a3b": "#3d7ef5",
 };
 
 export function modelColor(model: string): string {

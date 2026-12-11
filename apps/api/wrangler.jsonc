@@ -43,6 +43,12 @@
       "migrations_dir": "drizzle"
     }
   ],
+  "r2_buckets": [
+    {
+      "binding": "USAGE_ARCHIVE",
+      "bucket_name": "router-usage-archive"
+    }
+  ],
   "durable_objects": {
     "bindings": [
       {

@@ -19,6 +19,8 @@ export interface Secrets {
 export interface ApiEnv extends Secrets {
   DB: D1Database;
   USER_USAGE: DurableObjectNamespace<UserUsage>;
+  // Cold storage for usage logs past retention. Written, never read.
+  USAGE_ARCHIVE: R2Bucket;
   BETTER_AUTH_URL: string;
   RESEND_FROM_EMAIL: string;
 }

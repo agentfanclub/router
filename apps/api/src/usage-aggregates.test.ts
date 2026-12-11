@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { readdirSync, readFileSync } from "node:fs";
 import { beforeEach, describe, expect, test } from "bun:test";
-import { dailyUsage, rollUpStatements, usageWriteStatements, type UsageRecord } from "./usage-aggregates";
+import { archiveLogs, dailyUsage, rollUpStatements, usageWriteStatements, type UsageRecord } from "./usage-aggregates";
 
 // Applies the real migrations to in-memory SQLite and runs statements
 // through a minimal D1 stand-in.
@@ -77,7 +77,7 @@ describe("lifetime totals", () => {
     await write(pending({ id: "req-2", status: "aborted", costMicro: 300, estimated: true }));
     const now = Date.parse("2026-11-09T06:15:00Z");
     const [before] = await dailyUsage(d1, { since: "2026-10-30" });
-    await d1.batch(rollUpStatements(d1, now).statements);
+    await d1.batch(rollUpStatements(d1, now, Number.MAX_SAFE_INTEGER).statements);
     const [after] = await dailyUsage(d1, { since: "2026-10-30" });
     expect(before).toMatchObject({ costMicro: 900, estimatedCostMicro: 300 });
     expect(after).toEqual(before!);
@@ -127,12 +127,26 @@ describe("daily rollup", () => {
     await write(settled({ id: "d", createdAt: Date.parse("2026-11-02T06:00:00Z") })); // Nov 2, 00:00 CST
     await write(settled({ id: "e", createdAt: Date.parse("2026-11-08T12:00:00Z"), sessionId: "ses_b" }));
   };
-  const rollUp = () => d1.batch(rollUpStatements(d1, now).statements);
+  // A stand-in R2 bucket that keeps objects in memory.
+  let objects: Map<string, { body: ArrayBuffer; logs: string }>;
+  const bucket = {
+    async put(key: string, body: ArrayBuffer, options: R2PutOptions) {
+      objects.set(key, { body, logs: options.customMetadata!.logs! });
+    },
+  } as unknown as R2Bucket;
+  const unzip = async (body: ArrayBuffer) =>
+    (await new Response(new Blob([body]).stream().pipeThrough(new DecompressionStream("gzip"))).text())
+      .trim().split("\n").map((line) => JSON.parse(line));
+  beforeEach(() => { objects = new Map(); });
+  const rollUp = async () => {
+    const { maxRowid } = await archiveLogs(d1, bucket, now);
+    await d1.batch(rollUpStatements(d1, now, maxRowid).statements);
+  };
 
   test("folds logs from days past retention into Central days and deletes them", async () => {
     await writeDays();
     const before = totals();
-    expect(new Date(rollUpStatements(d1, now).cutoff).toISOString()).toBe("2026-11-02T06:00:00.000Z");
+    expect(new Date(rollUpStatements(d1, now, 0).cutoff).toISOString()).toBe("2026-11-02T06:00:00.000Z");
     await rollUp();
 
     expect(sqlite.query(`SELECT id FROM usage_log ORDER BY id`).all()).toEqual([{ id: "d" }, { id: "e" }]);
@@ -158,5 +172,47 @@ describe("daily rollup", () => {
     ]);
     expect(await dailyUsage(d1, { since: "2026-11-02", userId: "u1" })).toHaveLength(2);
     expect(await dailyUsage(d1, { since: "2026-10-30", userId: "someone-else" })).toEqual([]);
+  });
+
+  test("archives logs past retention to R2 by Central day before deleting them", async () => {
+    await writeDays();
+    await rollUp();
+
+    expect([...objects.keys()]).toEqual(["usage_log/2026-11-01/2026-11-09T06:15:00.000Z.ndjson.gz"]);
+    const object = objects.get("usage_log/2026-11-01/2026-11-09T06:15:00.000Z.ndjson.gz")!;
+    expect(object.logs).toBe("3");
+    const rows = await unzip(object.body);
+    expect(rows.map((row) => row.id)).toEqual(["a", "b", "c"]);
+    expect(rows[0]).toEqual({
+      id: "a", user_id: "u1", api_key_id: "k1", session_id: "ses_a", model: "glm-5.3", upstream: "lumen", billed: "club",
+      input_tokens: 100, output_tokens: 50, cached_tokens: 10, charge_micro: 900, cost_micro: 600, estimated: 0,
+      status: "ok", duration_ms: 5, created_at: Date.parse("2026-11-01T05:30:00Z"),
+    });
+  });
+
+  test("leaves logs written after the archive for the next run", async () => {
+    await writeDays();
+    const { maxRowid, archivedLogs } = await archiveLogs(d1, bucket, now);
+    expect(archivedLogs).toBe(3);
+    // A late log for an old day lands between the archive and the rollup.
+    await write(settled({ id: "late", createdAt: Date.parse("2026-11-01T12:00:00Z") }));
+    await d1.batch(rollUpStatements(d1, now, maxRowid).statements);
+    expect(sqlite.query(`SELECT id FROM usage_log ORDER BY id`).all()).toEqual([{ id: "d" }, { id: "e" }, { id: "late" }]);
+
+    // The next run, an hour later, archives it under its own run time.
+    const next = await archiveLogs(d1, bucket, now + 60 * 60 * 1000);
+    await d1.batch(rollUpStatements(d1, now + 60 * 60 * 1000, next.maxRowid).statements);
+    expect(sqlite.query(`SELECT id FROM usage_log ORDER BY id`).all()).toEqual([{ id: "d" }, { id: "e" }]);
+    expect([...objects.keys()]).toEqual([
+      "usage_log/2026-11-01/2026-11-09T06:15:00.000Z.ndjson.gz",
+      "usage_log/2026-11-01/2026-11-09T07:15:00.000Z.ndjson.gz",
+    ]);
+    expect(sqlite.query(`SELECT requests FROM usage_daily WHERE model = 'glm-5.3'`).get()).toEqual({ requests: 3 });
+  });
+
+  test("archives nothing when no logs are past retention", async () => {
+    await write(settled({ id: "e", createdAt: Date.parse("2026-11-08T12:00:00Z") }));
+    expect(await archiveLogs(d1, bucket, now)).toEqual({ maxRowid: 0, archivedLogs: 0 });
+    expect(objects.size).toBe(0);
   });
 });

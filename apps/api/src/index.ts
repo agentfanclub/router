@@ -38,7 +38,7 @@ const app = HttpRouter.toWebHandler(routes.pipe(
 
 export default {
   fetch: (request, _env, ctx) => app.handler(request, Context.make(WorkerExecution, ctx)),
-  scheduled: (_controller, _env, ctx) => ctx.waitUntil(Effect.runPromise(rollUpUsageLogs().pipe(
+  scheduled: (_controller, _env, ctx) => ctx.waitUntil(Effect.runPromise(rollUpUsageLogs(env.USAGE_ARCHIVE).pipe(
     Effect.provideService(Db, drizzle(env.DB)),
     Effect.catch((error) => Effect.sync(() => console.error({ event: "usage_rollup_error", error: String(error.cause) }))),
   ))),

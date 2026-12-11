@@ -71,7 +71,8 @@ export function usageWriteStatements(d1: D1Database, record: UsageRecord): D1Pre
 }
 
 // Raw logs are kept for this many full Central days before today. They back
-// the logs and sessions pages; older usage survives only as daily totals.
+// the logs and sessions pages. Older usage is queryable only as daily totals;
+// the raw logs are archived to R2 (see archiveLogs).
 export const LOG_RETENTION_DAYS = 7;
 
 // Renders a drizzle SQL fragment as a D1 statement.
@@ -138,13 +139,57 @@ export async function dailyUsage(d1: D1Database, { since, userId }: { since: str
   return results;
 }
 
+// Logs older than this are past retention: archived, rolled up, deleted.
+export function retentionCutoff(now: number): number {
+  return centralDayStart(addDays(centralDay(now), -LOG_RETENTION_DAYS));
+}
+
+// Logs read from D1 per archive query.
+const ARCHIVE_PAGE_SIZE = 5000;
+
+// Copies every log past retention to R2 before the rollup deletes it, as
+// gzipped NDJSON of raw usage_log rows, one object per Central day and run:
+// `usage_log/<day>/<run time>.ndjson.gz`. Returns the highest rowid copied,
+// so the rollup deletes only logs that were archived: a log written while
+// this runs waits for the next run.
+export async function archiveLogs(d1: D1Database, bucket: R2Bucket, now: number): Promise<{ maxRowid: number; archivedLogs: number }> {
+  const cutoff = retentionCutoff(now);
+  const byDay = new Map<string, string[]>();
+  let maxRowid = 0;
+  let archivedLogs = 0;
+  for (;;) {
+    const { results } = await d1.prepare(`SELECT rowid AS _rowid, * FROM usage_log WHERE created_at < ?1 AND rowid > ?2 ORDER BY rowid LIMIT ?3`)
+      .bind(cutoff, maxRowid, ARCHIVE_PAGE_SIZE).all<{ _rowid: number; created_at: number }>();
+    for (const { _rowid, ...row } of results) {
+      const day = centralDay(row.created_at);
+      let lines = byDay.get(day);
+      if (!lines) byDay.set(day, lines = []);
+      lines.push(JSON.stringify(row));
+      maxRowid = _rowid;
+    }
+    archivedLogs += results.length;
+    if (results.length < ARCHIVE_PAGE_SIZE) break;
+  }
+  const run = new Date(now).toISOString();
+  for (const [day, lines] of byDay) {
+    const gzipped = await new Response(new Blob([lines.join("\n") + "\n"]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer();
+    await bucket.put(`usage_log/${day}/${run}.ndjson.gz`, gzipped, {
+      httpMetadata: { contentType: "application/x-ndjson", contentEncoding: "gzip" },
+      customMetadata: { logs: String(lines.length) },
+    });
+  }
+  return { maxRowid, archivedLogs };
+}
+
 // Folds logs from Central days past retention into usage_daily, then deletes
-// them, in one transaction so nothing is counted twice or lost.
-export function rollUpStatements(d1: D1Database, now: number): { cutoff: number; statements: D1PreparedStatement[] } {
-  const cutoff = centralDayStart(addDays(centralDay(now), -LOG_RETENTION_DAYS));
+// them, in one transaction so nothing is counted twice or lost. Only logs up
+// to `maxRowid`, the last one archived, are touched.
+export function rollUpStatements(d1: D1Database, now: number, maxRowid: number): { cutoff: number; statements: D1PreparedStatement[] } {
+  const cutoff = retentionCutoff(now);
+  const archived = sql`created_at < ${cutoff} AND rowid <= ${maxRowid}`;
   const rollUp = prepare(d1, sql`
     INSERT INTO usage_daily (${DAILY_COLUMNS})
-    SELECT * FROM (${logsByDay(sql`created_at < ${cutoff}`)}) WHERE true
+    SELECT * FROM (${logsByDay(archived)}) WHERE true
     -- Only a log written long after its day was rolled up conflicts.
     ON CONFLICT (user_id, day, model) DO UPDATE SET
       requests = requests + excluded.requests,
@@ -156,17 +201,20 @@ export function rollUpStatements(d1: D1Database, now: number): { cutoff: number;
       personal_charge_micro = personal_charge_micro + excluded.personal_charge_micro,
       cost_micro = cost_micro + excluded.cost_micro,
       estimated_cost_micro = estimated_cost_micro + excluded.estimated_cost_micro`);
-  const prune = d1.prepare("DELETE FROM usage_log WHERE created_at < ?1").bind(cutoff);
+  const prune = d1.prepare("DELETE FROM usage_log WHERE created_at < ?1 AND rowid <= ?2").bind(cutoff, maxRowid);
   return { cutoff, statements: [rollUp, prune] };
 }
 
 // Runs daily at 06:15 UTC (Cloudflare cron schedules are always UTC), just
-// after Central midnight in both standard and daylight time.
-export const rollUpUsageLogs = Effect.fn("rollUpUsageLogs")(function* (now: number = Date.now()) {
-  const { cutoff, deletedLogs } = yield* query(async ({ $client: d1 }) => {
-    const { cutoff, statements } = rollUpStatements(d1, now);
+// after Central midnight in both standard and daylight time. If archiving
+// fails, nothing is rolled up and the next run tries again.
+export const rollUpUsageLogs = Effect.fn("rollUpUsageLogs")(function* (archive: R2Bucket, now: number = Date.now()) {
+  const { cutoff, archivedLogs, deletedLogs } = yield* query(async ({ $client: d1 }) => {
+    const { maxRowid, archivedLogs } = await archiveLogs(d1, archive, now);
+    if (archivedLogs === 0) return { cutoff: retentionCutoff(now), archivedLogs, deletedLogs: 0 };
+    const { cutoff, statements } = rollUpStatements(d1, now, maxRowid);
     const [, deleted] = await d1.batch(statements);
-    return { cutoff, deletedLogs: deleted!.meta.changes };
+    return { cutoff, archivedLogs, deletedLogs: deleted!.meta.changes };
   });
-  console.info({ event: "usage_rollup", cutoff, deletedLogs });
+  console.info({ event: "usage_rollup", cutoff, archivedLogs, deletedLogs });
 });

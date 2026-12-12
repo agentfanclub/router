@@ -34,6 +34,11 @@
   grid-template-columns: 26% 34% minmax(0, 1fr) 100px 48px;
 }
 
+/* API keys columns plus room for the move up and down buttons. */
+.lumen-keys-table tr {
+  grid-template-columns: 26% 34% minmax(0, 1fr) 100px 104px;
+}
+
 .models-table tr {
   grid-template-columns: minmax(220px, 1fr) 148px repeat(3, 124px) 132px;
 }

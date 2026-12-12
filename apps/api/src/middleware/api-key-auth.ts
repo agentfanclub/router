@@ -11,7 +11,7 @@ export interface ApiKeyIdentityValue {
   keyId: string;
   userId: string;
   limits: UsageLimits;
-  // The user's oldest active personal Lumen key, when one exists. The
+  // The user's first active personal Lumen key, when one exists. The
   // ciphertext is decrypted only if a request is actually routed to it.
   byok: { id: string; ciphertext: string } | null;
 }
@@ -54,11 +54,11 @@ const makeApiKeyAuth = (allowUserSession: boolean) => HttpRouter.middleware()(
 export const apiKeyAuth = makeApiKeyAuth(false);
 export const userOrApiKeyAuth = makeApiKeyAuth(true);
 
-// The user's oldest active personal Lumen key.
-const oldestByokKey = (column: "id" | "ciphertext") => sql<string | null>`(
+// The user's first active personal Lumen key in the order they set.
+const firstByokKey = (column: "id" | "ciphertext") => sql<string | null>`(
   SELECT ${sql.raw(column)} FROM byok_key
   WHERE user_id = ${apiKey.userId} AND status = 'active'
-  ORDER BY created_at ASC LIMIT 1
+  ORDER BY position ASC, created_at ASC LIMIT 1
 )`;
 
 // Gates on a valid API key and resolves whose allowance the request draws on.
@@ -73,8 +73,8 @@ export const inferenceKeyAuth = HttpRouter.middleware<{ provides: ApiKeyIdentity
           userId: apiKey.userId,
           fiveHourMicro: usageLimit.fiveHourMicro,
           weeklyMicro: usageLimit.weeklyMicro,
-          byokId: oldestByokKey("id"),
-          byokCiphertext: oldestByokKey("ciphertext"),
+          byokId: firstByokKey("id"),
+          byokCiphertext: firstByokKey("ciphertext"),
         })
         .from(apiKey)
         .leftJoin(usageLimit, eq(usageLimit.userId, apiKey.userId))

@@ -150,7 +150,8 @@ export const usageLimit = sqliteTable("usage_limit", {
 
 // A user's own Lumen API key. The key itself is AES-GCM encrypted under the
 // worker's BYOK_ENCRYPTION_KEY secret; only the ciphertext is stored. Active
-// keys are a fallback upstream when the club's shared allowance cannot serve.
+// keys are a fallback upstream when the club's shared allowance cannot serve,
+// and the user's lowest-position active key is the one used.
 export const byokKeyStatuses = ["active", "invalid"] as const;
 
 export const byokKey = sqliteTable("byok_key", {
@@ -160,6 +161,7 @@ export const byokKey = sqliteTable("byok_key", {
   ciphertext: text("ciphertext").notNull(),
   lastFive: text("last_five").notNull(),
   status: text("status", { enum: byokKeyStatuses }).notNull().default("active"),
+  position: integer("position").notNull().default(0),
   ...timestamps,
 }, (table) => [index("byok_key_user_idx").on(table.userId, table.status)]);
 

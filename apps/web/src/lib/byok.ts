@@ -26,6 +26,10 @@ export const addByokKey = createServerFn({ method: "POST" })
   .validator((data: { label: string; key: string }) => data)
   .handler(({ data }) => requestByok<ByokKeyRow>("/api/byok/keys", "POST", data));
 
+export const reorderByokKeys = createServerFn({ method: "POST" })
+  .validator((data: { ids: string[] }) => data)
+  .handler(({ data }) => requestByok<{ success: true }>("/api/byok/keys/order", "PUT", data));
+
 export const deleteByokKey = createServerFn({ method: "POST" })
   .validator((data: { id: string }) => data)
   .handler(({ data }) =>

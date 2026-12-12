@@ -9,6 +9,7 @@ type TableVariant =
   | "api-keys"
   | "leaderboard"
   | "logs"
+  | "lumen-keys"
   | "models"
   | "models-usage";
 
@@ -16,6 +17,7 @@ const variantClass: Record<TableVariant, string> = {
   "api-keys": "api-keys-table",
   leaderboard: "leaderboard-table",
   logs: "logs-table",
+  "lumen-keys": "lumen-keys-table",
   models: "models-table",
   "models-usage": "models-usage-table",
 };

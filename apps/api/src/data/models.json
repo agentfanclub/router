@@ -222,8 +222,8 @@
     "reasoning": true,
     "tool_call": true,
     "limit": {
-      "context": 262144,
-      "output": 65536
+      "context": 1048570,
+      "output": 262144
     },
     "cost": {
       "input": 0.05,

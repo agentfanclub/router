@@ -5,10 +5,10 @@ import { byokKey } from "../db/schema";
 import type { DenyReason, UsageSnapshot } from "../do/user-usage";
 import { OpenAiError } from "../http";
 import { ApiKeyIdentity, inferenceKeyAuth } from "../middleware/api-key-auth";
-import { query, UsageCoordinator, WorkerEnv, WorkerExecution } from "../services";
+import { Db, query, UsageCoordinator, WorkerEnv, WorkerExecution } from "../services";
 import { catalog, modelUpstream, upstreamKeys, upstreams, type CatalogModel, type ModelCost, type UpstreamRoute } from "../upstreams";
 import { decryptSecret } from "../util/secret-box";
-import { aggregateEventStream, ChatCompletionAggregator } from "../util/sse-aggregate";
+import { aggregateEventStream, ChatCompletionAggregator, toErrorBody } from "../util/sse-aggregate";
 import { usageCaptureTransform } from "../util/sse-usage";
 import { diagnosticIdentifier, upstreamErrorFields } from "../util/upstream-diagnostics";
 import { publicWindow } from "../util/usage-public";
@@ -31,10 +31,21 @@ const FAILOVER_STATUSES = [401, 402, 429];
 // Club keys tried per route before failing over to the next one.
 const KEYS_PER_ROUTE = 3;
 
-// How often a non-streaming reply that is still being generated sends a
-// whitespace byte, so proxies with idle timeouts (Cloudflare's is ~100s) keep
-// the connection open. JSON parsers skip leading whitespace.
+// How often a reply that is still being generated sends a keepalive (an SSE
+// comment for streams, a whitespace byte for non-streaming replies) when
+// nothing else was written, so proxies with idle timeouts (Cloudflare's is
+// ~100s) keep the connection open.
 const KEEPALIVE_MS = 20_000;
+const KEEPALIVE_COMMENT = ": keep-alive\n\n";
+
+// How long the router waits for an upstream to answer before it commits to a
+// 200 and keeps the client alive instead. Upstreams that answer within it,
+// fast errors included, are relayed with their real status. Some take minutes
+// just to send headers.
+const COMMIT_GRACE_MS = 5_000;
+
+// Overridable so tests can run with short timers.
+export const inferenceTiming = { commitGraceMs: COMMIT_GRACE_MS, keepaliveMs: KEEPALIVE_MS };
 
 // The fields the router reads. Everything else is forwarded untouched.
 const ChatFields = Schema.Struct({
@@ -105,7 +116,7 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   const execution = yield* WorkerExecution;
   const identity = yield* ApiKeyIdentity;
   const usage = yield* UsageCoordinator;
-  const { signal } = yield* HttpServerRequest.toWeb(request);
+  const { signal: requestSignal } = yield* HttpServerRequest.toWeb(request);
 
   const text = yield* request.text.pipe(
     Effect.mapError(() => chatError(400, "invalid_request", "Unable to read the request body.")),
@@ -201,6 +212,13 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   };
   const settleNow = (status: Status, parsed: ParsedUsage | null = null) => Effect.promise(() => finish(status, parsed));
 
+  // Upstream attempts stop when the client goes away, including when it
+  // cancels a response that was committed before any upstream answered.
+  const upstreamAbort = new AbortController();
+  if (requestSignal.aborted) upstreamAbort.abort();
+  else requestSignal.addEventListener("abort", () => upstreamAbort.abort(), { once: true });
+  const signal = upstreamAbort.signal;
+
   let byokUnreadable = false;
 
   // The next key to try on a route, or null when the route has none left.
@@ -220,6 +238,7 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   });
 
   let attempt = 0;
+  let attemptRoute: UpstreamRoute = decision.route;
   const send = (candidate: UpstreamRoute, key: string) => {
     const upstream = upstreams[candidate === "byok" ? "lumen" : candidate];
     const body: Record<string, unknown> = { ...chat.raw, model: modelUpstream(model, candidate)?.slug ?? chat.model };
@@ -232,6 +251,7 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
     body.stream_options = { ...(body.stream_options as object | undefined), include_usage: true };
     upstream.prepareBody?.(body);
 
+    attemptRoute = candidate;
     const attemptContext = { ...logContext, route: candidate, attempt: ++attempt };
     const attemptStartedAt = Date.now();
     console.info({ event: "upstream_started", ...attemptContext });
@@ -274,150 +294,263 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
 
   // Start on the admitted route and fail over through the rest in priority
   // order. A request admitted to the user's own key is over the club
-  // allowance and never falls back onto a club route.
+  // allowance and never falls back onto a club route. Within a club route, a
+  // refused key is followed by another random key. A request that ends
+  // without a response is settled here.
   const attempts = decision.route === "byok"
     ? ["byok" as const]
     : [decision.route, ...routes.filter((candidate) => candidate !== decision.route)];
-  // Within a club route, a refused key is followed by another random key.
-  let upstream: Response | null = null;
-  routes: for (const candidate of attempts) {
-    const tried = new Set<string>();
-    while (tried.size < KEYS_PER_ROUTE && !signal.aborted) {
-      const key = yield* nextKey(candidate, tried);
-      if (!key) break;
-      tried.add(key);
-      const response = yield* send(candidate, key);
-      // An unreachable upstream will not answer on another key either.
-      if (!response) continue routes;
-      void upstream?.body?.cancel().catch(() => { });
-      upstream = response;
-      route = candidate;
-      if (candidate === "byok" && (response.status === 401 || response.status === 403)) yield* invalidateByok;
-      if (!FAILOVER_STATUSES.includes(response.status)) break routes;
+  const resolveUpstream = Effect.gen(function* () {
+    let upstream: Response | null = null;
+    routes: for (const candidate of attempts) {
+      const tried = new Set<string>();
+      while (tried.size < KEYS_PER_ROUTE && !signal.aborted) {
+        const key = yield* nextKey(candidate, tried);
+        if (!key) break;
+        tried.add(key);
+        const response = yield* send(candidate, key);
+        // An unreachable upstream will not answer on another key either.
+        if (!response) continue routes;
+        void upstream?.body?.cancel().catch(() => { });
+        upstream = response;
+        route = candidate;
+        if (candidate === "byok" && (response.status === 401 || response.status === 403)) yield* invalidateByok;
+        if (!FAILOVER_STATUSES.includes(response.status)) break routes;
+      }
     }
-  }
 
-  if (!upstream) {
-    if (signal.aborted) {
-      yield* settleNow("aborted");
-      return HttpServerResponse.empty({ status: 499, headers: { "x-router-request-id": requestId } });
+    if (!upstream) {
+      if (signal.aborted) {
+        yield* settleNow("aborted");
+        return { kind: "aborted" } as const;
+      }
+      yield* settleNow("error");
+      const error = byokUnreadable && attempts.length === 1
+        ? chatError(502, "byok_unreadable", "Unable to use your personal Lumen key. Re-add it from Connections.", requestId)
+        : chatError(502, "upstream_unreachable", "Unable to reach the upstream.", requestId);
+      return { kind: "failed", error } as const;
     }
-    yield* settleNow("error");
-    return yield* byokUnreadable && attempts.length === 1
-      ? chatError(502, "byok_unreadable", "Unable to use your personal Lumen key. Re-add it from Connections.", requestId)
-      : chatError(502, "upstream_unreachable", "Unable to reach the upstream.", requestId);
-  }
+    upstreamAccepted = upstream.ok || upstream.status >= 500;
+    return { kind: "served", response: upstream } as const;
+  });
 
-  const served = upstream;
-  upstreamAccepted = served.ok || served.status >= 500;
-  const upstreamSlug = modelUpstream(model, route)?.slug;
-  const publicModel = upstreamSlug !== undefined && upstreamSlug !== chat.model ? chat.model : undefined;
-  const respond = (body: BodyInit | null, rewritten = false) => {
-    const headers = new Headers(served.headers);
-    if (rewritten) {
-      headers.delete("content-length");
-      headers.delete("content-encoding");
-    }
-    headers.set("x-router-session", sessionId);
-    headers.set("x-router-request-id", requestId);
-    return HttpServerResponse.fromWeb(new Response(body, { status: served.status, headers }));
-  };
-
-  if (!served.ok || !served.body) {
-    const errorText = yield* Effect.promise(() => served.text().catch(() => ""));
-    console.error({ event: "upstream_http_error", ...logContext, route, upstreamStatus: served.status, ...upstreamErrorFields(jsonObject(errorText)?.error) });
-    yield* settleNow("error");
-    return respond(errorText || null);
-  }
-
-  const isEventStream = (served.headers.get("content-type") ?? "").includes("text/event-stream");
-  if (!chat.stream && isEventStream) {
-    return keepAliveCompletion(served.body, {
-      requestId,
-      sessionId,
-      model: publicModel ?? chat.model,
-      capture: usageCaptureTransform({
-        clientWantsUsage: true,
-        publicModel,
-        onError: (error) => console.error({ event: "upstream_stream_error", ...logContext, route, upstreamStatus: served.status, ...upstreamErrorFields(error) }),
-        onFinish: finish,
-      }),
-      onInterrupted: () => console.error({ event: "upstream_stream_interrupted", ...logContext, route, upstreamStatus: served.status, clientAborted: signal.aborted }),
-      waitUntil: (promise) => execution.waitUntil(promise),
+  // Failover runs detached from this handler, so it can keep going after a
+  // 200 has been committed to the client.
+  type Outcome = { kind: "aborted" } | { kind: "failed"; error: OpenAiError } | { kind: "served"; response: Response };
+  let resolved = false;
+  const outcome: Promise<Outcome> = Effect.runPromiseWith(yield* Effect.context<Db>())(resolveUpstream)
+    .catch(async (error: unknown): Promise<Outcome> => {
+      console.error({ event: "inference_resolve_error", ...logContext, errorName: errorName(error) });
+      await finish("error", null);
+      return { kind: "failed", error: chatError(502, "upstream_unreachable", "Unable to reach the upstream.", requestId) };
+    })
+    .finally(() => {
+      resolved = true;
     });
-  }
 
-  // An upstream that answered with plain JSON is passed through as is.
-  if (!isEventStream) {
-    const responseText = yield* Effect.tryPromise(() => served.text()).pipe(Effect.orElseSucceed(() => null));
+  const isEventStream = (served: Response) => (served.headers.get("content-type") ?? "").includes("text/event-stream");
+  const publicModelFor = () => {
+    const upstreamSlug = modelUpstream(model, route)?.slug;
+    return upstreamSlug !== undefined && upstreamSlug !== chat.model ? chat.model : undefined;
+  };
+  // Streams are proxied as web streams. Usage is captured on the way through
+  // and settled before the terminal events reach the client.
+  const streamSource = (served: Response & { body: ReadableStream<Uint8Array> }, clientWantsUsage: boolean): EventSource => {
+    const capture = usageCaptureTransform({
+      clientWantsUsage,
+      publicModel: publicModelFor(),
+      onError: (error) => console.error({ event: "upstream_stream_error", ...logContext, route, upstreamStatus: served.status, ...upstreamErrorFields(error) }),
+      onFinish: finish,
+    });
+    return {
+      events: served.body.pipeThrough(capture.transform),
+      finish: capture.finish,
+      onInterrupted: (error) => console.error({
+        event: "upstream_stream_interrupted", ...logContext, route, upstreamStatus: served.status, clientAborted: signal.aborted,
+        ...(error === undefined ? {} : { errorName: errorName(error) }),
+      }),
+    };
+  };
+  // An upstream error response, logged and settled.
+  const readUpstreamError = async (served: Response) => {
+    const errorText = await served.text().catch(() => "");
+    console.error({ event: "upstream_http_error", ...logContext, route, upstreamStatus: served.status, ...upstreamErrorFields(jsonObject(errorText)?.error) });
+    await finish("error", null);
+    return errorText;
+  };
+  // A plain JSON upstream reply, settled from its usage. Null when it could
+  // not be read.
+  const readUpstreamJson = async (served: Response) => {
+    const responseText = await served.text().catch(() => null);
     if (responseText === null) {
       console.error({ event: "upstream_body_read_error", ...logContext, route, upstreamStatus: served.status, clientAborted: signal.aborted });
-      yield* settleNow(signal.aborted ? "aborted" : "error");
-      return yield* chatError(502, "upstream_unreachable", "Unable to read the upstream response.", requestId);
+      await finish(signal.aborted ? "aborted" : "error", null);
+      return null;
     }
     const response = jsonObject(responseText);
     const error = response?.error;
     if (error) console.error({ event: "upstream_body_error", ...logContext, route, upstreamStatus: served.status, ...upstreamErrorFields(error) });
-    yield* settleNow(error ? "error" : "ok", parseOpenAiUsage(response?.usage));
-    if (publicModel && typeof response?.model === "string" && response.model !== publicModel) {
-      return respond(JSON.stringify({ ...response, model: publicModel }), true);
+    await finish(error ? "error" : "ok", parseOpenAiUsage(response?.usage));
+    const publicModel = publicModelFor();
+    const rewritten = publicModel !== undefined && typeof response?.model === "string" && response.model !== publicModel;
+    return { text: rewritten ? JSON.stringify({ ...response, model: publicModel }) : responseText, response, rewritten };
+  };
+  const unreadable = () => chatError(502, "upstream_unreachable", "Unable to read the upstream response.", requestId);
+
+  // Wait briefly for the upstream. Anything that answers in time, fast
+  // errors included, gets the same response and status as it always has.
+  let graceTimer: ReturnType<typeof setTimeout> | undefined;
+  const early = yield* Effect.promise(() => Promise.race([
+    outcome,
+    new Promise<null>((resolve) => {
+      graceTimer = setTimeout(() => resolve(null), inferenceTiming.commitGraceMs);
+    }),
+  ]));
+  clearTimeout(graceTimer);
+
+  if (early) {
+    if (early.kind === "aborted") return HttpServerResponse.empty({ status: 499, headers: { "x-router-request-id": requestId } });
+    if (early.kind === "failed") return yield* early.error;
+
+    const served = early.response;
+    const respond = (body: BodyInit | null, rewritten = false) => {
+      const headers = new Headers(served.headers);
+      if (rewritten) {
+        headers.delete("content-length");
+        headers.delete("content-encoding");
+      }
+      headers.set("x-router-session", sessionId);
+      headers.set("x-router-request-id", requestId);
+      return HttpServerResponse.fromWeb(new Response(body, { status: served.status, headers }));
+    };
+
+    if (!served.ok || !served.body) {
+      const errorText = yield* Effect.promise(() => readUpstreamError(served));
+      return respond(errorText || null);
     }
-    return respond(responseText);
+    const streaming = served as Response & { body: ReadableStream<Uint8Array> };
+
+    if (!chat.stream && isEventStream(served)) {
+      return committedResponse(keepAliveCompletion(Promise.resolve(streamSource(streaming, true)), {
+        model: chat.model,
+        waitUntil: (promise) => execution.waitUntil(promise),
+      }), "application/json", sessionId, requestId);
+    }
+
+    // An upstream that answered with plain JSON is passed through as is.
+    if (!isEventStream(served)) {
+      const json = yield* Effect.promise(() => readUpstreamJson(served));
+      if (!json) return yield* unreadable();
+      return respond(json.text, json.rewritten);
+    }
+
+    // Comments may be added between events, so the length can change.
+    return respond(keepAliveEventStream(Promise.resolve(streamSource(streaming, chat.clientWantsUsage)), {
+      waitUntil: (promise) => execution.waitUntil(promise),
+    }), true);
   }
 
-  // Streams are proxied as web streams. Usage is captured on the way through
-  // and settled before the terminal events reach the client.
-  const capture = usageCaptureTransform({
-    clientWantsUsage: chat.clientWantsUsage,
-    publicModel,
-    onError: (error) => console.error({ event: "upstream_stream_error", ...logContext, route, upstreamStatus: served.status, ...upstreamErrorFields(error) }),
-    onFinish: finish,
-  });
-  const output = new TransformStream<Uint8Array, Uint8Array>();
-  // Errors and client cancellation do not always reach the transformer's
-  // flush, so the pump is observed too.
-  const pump = served.body.pipeThrough(capture.transform).pipeTo(output.writable).catch(async (error: unknown) => {
-    console.error({ event: "upstream_stream_interrupted", ...logContext, route, upstreamStatus: served.status, clientAborted: signal.aborted, errorName: errorName(error) });
-    await capture.finish("aborted");
-  });
-  execution.waitUntil(pump);
-  return respond(output.readable, publicModel !== undefined);
+  // The upstream is slow to answer. Commit to a 200 now so proxies with idle
+  // timeouts (Cloudflare's is ~100s) keep the connection open, and keep it
+  // alive while failover carries on. A request that then fails ends with an
+  // OpenAI error object inside the 200.
+  console.info({ event: "client_committed_early", ...logContext, route: attemptRoute, attempt, graceMs: inferenceTiming.commitGraceMs });
+  const sse = chat.stream;
+  const errorPayload = (body: unknown) => sse ? `data: ${JSON.stringify(body)}\n\ndata: [DONE]\n\n` : JSON.stringify(body);
+  const committedSource = async (result: Outcome): Promise<EventSource> => {
+    if (result.kind === "aborted") return { text: "" };
+    if (result.kind === "failed") return { text: errorPayload(result.error.body) };
+    const served = result.response;
+    if (!served.ok || !served.body) {
+      const errorText = await readUpstreamError(served);
+      const error = jsonObject(errorText)?.error
+        ?? { message: errorText.trim() || `The upstream returned HTTP ${served.status}.`, type: "server_error", code: "upstream_error" };
+      return { text: errorPayload(toErrorBody(error)) };
+    }
+    if (isEventStream(served)) return streamSource(served as Response & { body: ReadableStream<Uint8Array> }, sse ? chat.clientWantsUsage : true);
+    const json = await readUpstreamJson(served);
+    if (!json) return { text: errorPayload(unreadable().body) };
+    if (!sse) return { text: json.text };
+    if (json.response?.error || !json.response) return { text: errorPayload(toErrorBody(json.response?.error)) };
+    return { text: `data: ${JSON.stringify(completionAsChunk(JSON.parse(json.text) as Record<string, unknown>, chat.clientWantsUsage))}\n\ndata: [DONE]\n\n` };
+  };
+  const options = {
+    waitUntil: (promise: Promise<unknown>) => execution.waitUntil(promise),
+    // A client that leaves before any upstream answered stops the attempts.
+    onCancel: () => {
+      if (!resolved) upstreamAbort.abort();
+    },
+    primed: true,
+  };
+  const source = outcome.then(committedSource);
+  return sse
+    ? committedResponse(keepAliveEventStream(source, options), "text/event-stream", sessionId, requestId)
+    : committedResponse(keepAliveCompletion(source, { ...options, model: chat.model }), "application/json", sessionId, requestId);
 });
 
-// Answers a non-streaming client from an upstream event stream. The 200 and
-// headers go out at once, whitespace follows every KEEPALIVE_MS while the
-// reply is generated, and the folded completion is written last. A stream
-// that fails part way ends with an OpenAI error object instead, still under
-// the 200 already sent.
-function keepAliveCompletion(upstreamBody: ReadableStream<Uint8Array>, options: {
-  requestId: string;
-  sessionId: string;
-  model: string;
-  capture: ReturnType<typeof usageCaptureTransform>;
-  onInterrupted: () => void;
+// What a kept-alive body reads: upstream events already passed through usage
+// capture, or a final payload written as is.
+type EventSource =
+  | {
+    events: ReadableStream<Uint8Array>;
+    finish: (status: "ok" | "error" | "aborted") => Promise<void>;
+    onInterrupted: (error?: unknown) => void;
+  }
+  | { text: string };
+
+interface KeepAliveOptions {
   waitUntil: (promise: Promise<unknown>) => void;
-}) {
+  // Called when the client cancels the body.
+  onCancel?: () => void;
+  // Send the first keepalive at once rather than after one interval.
+  primed?: boolean;
+}
+
+function committedResponse(body: ReadableStream<Uint8Array>, contentType: string, sessionId: string, requestId: string) {
+  return HttpServerResponse.fromWeb(new Response(body, {
+    status: 200,
+    headers: {
+      "content-type": contentType,
+      "cache-control": "no-store",
+      "x-router-session": sessionId,
+      "x-router-request-id": requestId,
+    },
+  }));
+}
+
+// Answers a non-streaming client. Whitespace goes out every keepalive
+// interval while the source is awaited and the reply is generated, and the
+// folded completion is written last. A source that fails ends with an OpenAI
+// error object instead, still under the 200 already sent. JSON parsers skip
+// the leading whitespace.
+function keepAliveCompletion(source: Promise<EventSource>, options: KeepAliveOptions & { model: string }): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   const aggregator = new ChatCompletionAggregator();
   let keepalive: ReturnType<typeof setInterval> | undefined;
   let closed = false;
-  const body = new ReadableStream<Uint8Array>({
+  return new ReadableStream<Uint8Array>({
     start(controller) {
       const write = (text: string) => {
-        if (closed) return;
+        if (closed || !text) return;
         try {
           controller.enqueue(encoder.encode(text));
         } catch {
           closed = true;
         }
       };
-      keepalive = setInterval(() => write(" "), KEEPALIVE_MS);
+      if (options.primed) write(" ");
+      keepalive = setInterval(() => write(" "), inferenceTiming.keepaliveMs);
       const work = (async () => {
         try {
-          const interrupted = !(await aggregateEventStream(upstreamBody.pipeThrough(options.capture.transform), aggregator));
-          if (interrupted) options.onInterrupted();
+          const resolved = await source.catch(() => ({ text: JSON.stringify(toErrorBody(undefined)) }));
+          if ("text" in resolved) {
+            write(resolved.text);
+            return;
+          }
+          const interrupted = !(await aggregateEventStream(resolved.events, aggregator));
+          if (interrupted) resolved.onInterrupted();
           // No-op when the stream already settled through the transform.
-          await options.capture.finish("aborted");
+          await resolved.finish("aborted");
           write(JSON.stringify(aggregator.result({ model: options.model })));
         } finally {
           clearInterval(keepalive);
@@ -436,17 +569,112 @@ function keepAliveCompletion(upstreamBody: ReadableStream<Uint8Array>, options: 
     cancel() {
       closed = true;
       clearInterval(keepalive);
+      options.onCancel?.();
     },
   });
-  return HttpServerResponse.fromWeb(new Response(body, {
-    status: 200,
-    headers: {
-      "content-type": "application/json",
-      "cache-control": "no-store",
-      "x-router-session": options.sessionId,
-      "x-router-request-id": options.requestId,
+}
+
+// Answers a streaming client. Upstream events are forwarded as they arrive,
+// and an SSE comment goes out whenever nothing was written for a keepalive
+// interval, before the first event or between events. Usage capture only
+// emits whole events, so a comment never lands inside one.
+function keepAliveEventStream(source: Promise<EventSource>, options: KeepAliveOptions): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  const comment = encoder.encode(KEEPALIVE_COMMENT);
+  let keepalive: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  let resolved: EventSource | undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      let wrote = false;
+      const write = (bytes: Uint8Array) => {
+        if (closed || bytes.byteLength === 0) return;
+        try {
+          controller.enqueue(bytes);
+          wrote = true;
+        } catch {
+          closed = true;
+        }
+      };
+      if (options.primed) write(comment);
+      keepalive = setInterval(() => {
+        if (!wrote) write(comment);
+        wrote = false;
+      }, inferenceTiming.keepaliveMs);
+      const work = (async () => {
+        let failure: unknown;
+        try {
+          resolved = await source.catch(() => ({ text: `data: ${JSON.stringify(toErrorBody(undefined))}\n\ndata: [DONE]\n\n` }));
+          if ("text" in resolved) {
+            write(encoder.encode(resolved.text));
+            return;
+          }
+          if (closed) {
+            // The client left while the upstream was being resolved.
+            await resolved.events.cancel().catch(() => { });
+            await resolved.finish("aborted");
+            return;
+          }
+          reader = resolved.events.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            write(value);
+          }
+        } catch (error) {
+          // Errors and client cancellation do not always reach the
+          // transformer's flush, so they are settled here too.
+          if (resolved && "events" in resolved) {
+            if (!closed) resolved.onInterrupted(error);
+            await resolved.finish("aborted");
+          }
+          failure = error;
+        } finally {
+          clearInterval(keepalive);
+          if (!closed) {
+            closed = true;
+            try {
+              if (failure === undefined) controller.close();
+              else controller.error(failure);
+            } catch {
+              // The client already went away.
+            }
+          }
+        }
+      })();
+      options.waitUntil(work);
     },
-  }));
+    async cancel(reason) {
+      closed = true;
+      clearInterval(keepalive);
+      options.onCancel?.();
+      if (resolved && "events" in resolved) {
+        resolved.onInterrupted(reason);
+        await reader?.cancel(reason).catch(() => { });
+        await resolved.finish("aborted");
+      }
+    },
+  });
+}
+
+// A chat.completion from an upstream that ignored `stream: true`, as the one
+// chunk a streaming client expects.
+function completionAsChunk(completion: Record<string, unknown>, includeUsage: boolean): Record<string, unknown> {
+  const { usage, choices, ...rest } = completion;
+  return {
+    ...rest,
+    object: "chat.completion.chunk",
+    choices: Array.isArray(choices)
+      ? choices.map((choice: { index?: unknown; message?: unknown; finish_reason?: unknown; logprobs?: unknown }) => ({
+        index: choice.index ?? 0,
+        delta: choice.message ?? {},
+        logprobs: choice.logprobs ?? null,
+        finish_reason: choice.finish_reason ?? null,
+      }))
+      : [],
+    ...(includeUsage && usage !== undefined ? { usage } : {}),
+  };
 }
 
 function limitReached(reason: DenyReason, snapshot: UsageSnapshot, requestId: string) {

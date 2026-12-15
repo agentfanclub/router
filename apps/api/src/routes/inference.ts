@@ -8,6 +8,7 @@ import { ApiKeyIdentity, inferenceKeyAuth } from "../middleware/api-key-auth";
 import { query, UsageCoordinator, WorkerEnv, WorkerExecution } from "../services";
 import { catalog, modelUpstream, upstreamKeys, upstreams, type CatalogModel, type ModelCost, type UpstreamRoute } from "../upstreams";
 import { decryptSecret } from "../util/secret-box";
+import { aggregateEventStream, ChatCompletionAggregator } from "../util/sse-aggregate";
 import { usageCaptureTransform } from "../util/sse-usage";
 import { diagnosticIdentifier, upstreamErrorFields } from "../util/upstream-diagnostics";
 import { publicWindow } from "../util/usage-public";
@@ -29,6 +30,11 @@ const FAILOVER_STATUSES = [401, 402, 429];
 
 // Club keys tried per route before failing over to the next one.
 const KEYS_PER_ROUTE = 3;
+
+// How often a non-streaming reply that is still being generated sends a
+// whitespace byte, so proxies with idle timeouts (Cloudflare's is ~100s) keep
+// the connection open. JSON parsers skip leading whitespace.
+const KEEPALIVE_MS = 20_000;
 
 // The fields the router reads. Everything else is forwarded untouched.
 const ChatFields = Schema.Struct({
@@ -217,9 +223,13 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   const send = (candidate: UpstreamRoute, key: string) => {
     const upstream = upstreams[candidate === "byok" ? "lumen" : candidate];
     const body: Record<string, unknown> = { ...chat.raw, model: modelUpstream(model, candidate)?.slug ?? chat.model };
-    // Streams always ask for usage so real token counts back the accounting.
-    // The extra usage chunk is hidden from clients that did not ask for it.
-    if (chat.stream) body.stream_options = { ...(body.stream_options as object | undefined), include_usage: true };
+    // Upstreams are always asked to stream, so long replies to non-streaming
+    // clients can be kept alive while they are folded back into one
+    // completion. Streams always ask for usage so real token counts back the
+    // accounting. The extra usage chunk is hidden from clients that did not
+    // ask for it.
+    body.stream = true;
+    body.stream_options = { ...(body.stream_options as object | undefined), include_usage: true };
     upstream.prepareBody?.(body);
 
     const attemptContext = { ...logContext, route: candidate, attempt: ++attempt };
@@ -321,7 +331,24 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   }
 
   const isEventStream = (served.headers.get("content-type") ?? "").includes("text/event-stream");
-  if (!chat.stream || !isEventStream) {
+  if (!chat.stream && isEventStream) {
+    return keepAliveCompletion(served.body, {
+      requestId,
+      sessionId,
+      model: publicModel ?? chat.model,
+      capture: usageCaptureTransform({
+        clientWantsUsage: true,
+        publicModel,
+        onError: (error) => console.error({ event: "upstream_stream_error", ...logContext, route, upstreamStatus: served.status, ...upstreamErrorFields(error) }),
+        onFinish: finish,
+      }),
+      onInterrupted: () => console.error({ event: "upstream_stream_interrupted", ...logContext, route, upstreamStatus: served.status, clientAborted: signal.aborted }),
+      waitUntil: (promise) => execution.waitUntil(promise),
+    });
+  }
+
+  // An upstream that answered with plain JSON is passed through as is.
+  if (!isEventStream) {
     const responseText = yield* Effect.tryPromise(() => served.text()).pipe(Effect.orElseSucceed(() => null));
     if (responseText === null) {
       console.error({ event: "upstream_body_read_error", ...logContext, route, upstreamStatus: served.status, clientAborted: signal.aborted });
@@ -356,6 +383,71 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   execution.waitUntil(pump);
   return respond(output.readable, publicModel !== undefined);
 });
+
+// Answers a non-streaming client from an upstream event stream. The 200 and
+// headers go out at once, whitespace follows every KEEPALIVE_MS while the
+// reply is generated, and the folded completion is written last. A stream
+// that fails part way ends with an OpenAI error object instead, still under
+// the 200 already sent.
+function keepAliveCompletion(upstreamBody: ReadableStream<Uint8Array>, options: {
+  requestId: string;
+  sessionId: string;
+  model: string;
+  capture: ReturnType<typeof usageCaptureTransform>;
+  onInterrupted: () => void;
+  waitUntil: (promise: Promise<unknown>) => void;
+}) {
+  const encoder = new TextEncoder();
+  const aggregator = new ChatCompletionAggregator();
+  let keepalive: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const write = (text: string) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(text));
+        } catch {
+          closed = true;
+        }
+      };
+      keepalive = setInterval(() => write(" "), KEEPALIVE_MS);
+      const work = (async () => {
+        try {
+          const interrupted = !(await aggregateEventStream(upstreamBody.pipeThrough(options.capture.transform), aggregator));
+          if (interrupted) options.onInterrupted();
+          // No-op when the stream already settled through the transform.
+          await options.capture.finish("aborted");
+          write(JSON.stringify(aggregator.result({ model: options.model })));
+        } finally {
+          clearInterval(keepalive);
+          if (!closed) {
+            closed = true;
+            try {
+              controller.close();
+            } catch {
+              // The client already went away.
+            }
+          }
+        }
+      })();
+      options.waitUntil(work);
+    },
+    cancel() {
+      closed = true;
+      clearInterval(keepalive);
+    },
+  });
+  return HttpServerResponse.fromWeb(new Response(body, {
+    status: 200,
+    headers: {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      "x-router-session": options.sessionId,
+      "x-router-request-id": options.requestId,
+    },
+  }));
+}
 
 function limitReached(reason: DenyReason, snapshot: UsageSnapshot, requestId: string) {
   const window = reason === "weekly_cap" ? snapshot.weekly : snapshot.fiveHour;

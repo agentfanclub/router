@@ -57,12 +57,10 @@
       }
     ]
   },
-  "migrations": [
-    {
-      "tag": "v1",
-      "new_sqlite_classes": [
-        "UserUsage"
-      ]
+  "exports": {
+    "UserUsage": {
+      "type": "durable-object",
+      "storage": "sqlite"
     }
-  ]
+  }
 }

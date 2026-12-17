@@ -138,7 +138,8 @@ function applyDelta(choice: Choice, delta: Record<string, unknown>): void {
   });
 }
 
-function toErrorBody(error: unknown): AggregatedError {
+// An OpenAI-style error body for an upstream error value of any shape.
+export function toErrorBody(error: unknown): AggregatedError {
   if (error && typeof error === "object") {
     const fields = error as Record<string, unknown>;
     return {

@@ -35,11 +35,13 @@ export class OpenAiError extends Data.TaggedError("OpenAiError")<{
   type?: string;
   headers?: Record<string, string>;
 }> {
-  [HttpServerRespondable.symbol]() {
+  // The `{ error }` body, also written into responses that already sent a 200.
+  get body() {
     const type = this.type ?? (this.status === 429 ? "rate_limit_error" : "server_error");
-    return Effect.succeed(HttpServerResponse.jsonUnsafe(
-      { error: { message: this.message, type, code: this.code, param: null } },
-      { status: this.status, headers: this.headers },
-    ));
+    return { error: { message: this.message, type, code: this.code, param: null } };
+  }
+
+  [HttpServerRespondable.symbol]() {
+    return Effect.succeed(HttpServerResponse.jsonUnsafe(this.body, { status: this.status, headers: this.headers }));
   }
 }

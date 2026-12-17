@@ -42,7 +42,7 @@ const KEEPALIVE_COMMENT = ": keep-alive\n\n";
 // 200 and keeps the client alive instead. Upstreams that answer within it,
 // fast errors included, are relayed with their real status. Some take minutes
 // just to send headers.
-const COMMIT_GRACE_MS = 5_000;
+const COMMIT_GRACE_MS = 15_000;
 
 // Overridable so tests can run with short timers.
 export const inferenceTiming = { commitGraceMs: COMMIT_GRACE_MS, keepaliveMs: KEEPALIVE_MS };

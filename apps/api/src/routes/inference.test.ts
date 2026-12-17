@@ -448,3 +448,66 @@ describe("slow upstreams", () => {
     }
   });
 });
+
+describe("stream interruptions", () => {
+  const encoder = new TextEncoder();
+  const first = `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.3", choices: [{ index: 0, delta: { role: "assistant", content: "hi" } }] })}\n\n`;
+  const interruptions = (log: ReturnType<typeof spyOn>) =>
+    log.mock.calls.filter(([entry]) => (entry as { event?: string } | undefined)?.event === "upstream_stream_interrupted");
+
+  test("a streaming client that disconnects is settled as aborted without logging an upstream interruption", async () => {
+    const settled: { status: string; usage: unknown }[] = [];
+    const { app, call, settle } = singleRouteApp(settled);
+    let upstreamCancelled = false;
+    const log = spyOn(console, "error").mockImplementation(() => { });
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new ReadableStream({
+      start(controller) {
+        // The upstream answers at once, then keeps generating.
+        controller.enqueue(encoder.encode(first));
+      },
+      cancel() {
+        upstreamCancelled = true;
+      },
+    }), { headers: { "content-type": "text/event-stream" } }));
+    try {
+      const response = await call({ model: "glm-5.3", messages: [], stream: true });
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toBe(first);
+      await reader.cancel();
+      await settle();
+      expect(upstreamCancelled).toBe(true);
+      expect(settled).toEqual([{ status: "aborted", usage: null }]);
+      expect(interruptions(log)).toEqual([]);
+    } finally {
+      log.mockRestore();
+      fetch.mockRestore();
+      await app.dispose();
+    }
+  });
+
+  test("an upstream stream that fails part way is logged as interrupted", async () => {
+    const settled: { status: string; usage: unknown }[] = [];
+    const { app, call, settle } = singleRouteApp(settled);
+    const log = spyOn(console, "error").mockImplementation(() => { });
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(encoder.encode(first));
+        setTimeout(() => controller.error(new TypeError("Network connection lost.")), 10);
+      },
+    }), { headers: { "content-type": "text/event-stream" } }));
+    try {
+      const response = await call({ model: "glm-5.3", messages: [], stream: true });
+      expect(response.status).toBe(200);
+      await response.text().catch(() => { });
+      await settle();
+      expect(settled).toEqual([{ status: "aborted", usage: null }]);
+      expect(interruptions(log)).toHaveLength(1);
+      expect(interruptions(log)[0]![0]).toMatchObject({ clientAborted: false, errorName: "TypeError" });
+    } finally {
+      log.mockRestore();
+      fetch.mockRestore();
+      await app.dispose();
+    }
+  });
+});

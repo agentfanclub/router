@@ -649,8 +649,9 @@ function keepAliveEventStream(source: Promise<EventSource>, options: KeepAliveOp
       closed = true;
       clearInterval(keepalive);
       options.onCancel?.();
+      // The client left. That is not an upstream interruption, so it is only
+      // settled as aborted, as before keepalives.
       if (resolved && "events" in resolved) {
-        resolved.onInterrupted(reason);
         await reader?.cancel(reason).catch(() => { });
         await resolved.finish("aborted");
       }

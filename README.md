@@ -69,9 +69,12 @@ the club allowance. A request admitted over the allowance stays on the
 personal route.
 
 Upstream requests always stream so the router can capture token usage.
-For non-streaming clients, it assembles the events into one JSON completion
-and sends whitespace every 20 seconds while waiting. If that stream fails
-after headers have gone out, the JSON body contains an error under HTTP 200.
+For non-streaming clients, it assembles the events into one JSON completion.
+If the upstream has not answered within 15 seconds, the router sends HTTP 200
+and keeps the connection open while it waits. Keepalives go out every 20
+seconds of inactivity, as SSE comments for streaming clients or whitespace
+for non-streaming clients. Errors after HTTP 200 carry an OpenAI error object
+in the response body or stream.
 
 Settlement replaces the reservation with reported usage. If the upstream
 never reports usage, the user is charged nothing, while the router records

@@ -137,10 +137,10 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   const price = toPrice(model.cost);
 
   // Club upstreams serving the model with a configured key, in priority
-  // order, then the user's own key when it can serve the model.
+  // order, then the user's own keys when they can serve the model.
   const clubUpstreams = model.upstreams.filter(({ provider }) => upstreamKeys(env, provider).length > 0);
   const routes: UpstreamRoute[] = clubUpstreams.map(({ provider }) => provider);
-  if (identity.byok && env.BYOK_ENCRYPTION_KEY && modelUpstream(model, "byok")) routes.push("byok");
+  if (identity.byok.length > 0 && env.BYOK_ENCRYPTION_KEY && modelUpstream(model, "byok")) routes.push("byok");
   if (routes.length === 0) {
     console.error({ event: "inference_no_upstream", ...logContext });
     return yield* chatError(503, "no_upstream", "No upstream is currently available to serve this request.", requestId);
@@ -219,22 +219,35 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   else requestSignal.addEventListener("abort", () => upstreamAbort.abort(), { once: true });
   const signal = upstreamAbort.signal;
 
-  let byokUnreadable = false;
+  let byokUnreadable = 0;
+
+  // How many keys a route may try before failing over to the next route.
+  // Every one of the user's own keys is tried, in the order they set.
+  const keyLimit = (candidate: UpstreamRoute) => candidate === "byok" ? identity.byok.length : KEYS_PER_ROUTE;
 
   // The next key to try on a route, or null when the route has none left.
-  const nextKey = Effect.fn(function* (candidate: UpstreamRoute, tried: ReadonlySet<string>) {
+  // `id` is what `tried` records: the stored key's id for the user's own
+  // keys, the key itself for club keys. Personal keys that cannot be
+  // decrypted are recorded as tried and skipped.
+  const nextKey = Effect.fn(function* (candidate: UpstreamRoute, tried: Set<string>) {
     if (candidate === "byok") {
-      if (tried.size > 0) return null;
-      const key = yield* Effect.tryPromise(() => decryptSecret(identity.byok!.ciphertext, env.BYOK_ENCRYPTION_KEY!)).pipe(
-        Effect.orElseSucceed(() => null),
-      );
-      byokUnreadable ||= key === null;
-      return key;
+      for (const stored of identity.byok) {
+        if (tried.has(stored.id)) continue;
+        const secret = yield* Effect.tryPromise(() => decryptSecret(stored.ciphertext, env.BYOK_ENCRYPTION_KEY!)).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        if (secret !== null) return { id: stored.id, secret };
+        tried.add(stored.id);
+        byokUnreadable++;
+      }
+      return null;
     }
     // A random untried key. Random choice evens out across per-key rate
     // limits without tracking usage.
     const keys = upstreamKeys(env, candidate).filter((key) => !tried.has(key));
-    return keys.length > 0 ? keys[Math.floor(Math.random() * keys.length)]! : null;
+    if (keys.length === 0) return null;
+    const key = keys[Math.floor(Math.random() * keys.length)]!;
+    return { id: key, secret: key };
   });
 
   let attempt = 0;
@@ -287,7 +300,7 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
 
   // A personal key Lumen refuses is marked invalid so later requests stop
   // trying it.
-  const invalidateByok = query((db) => db.update(byokKey).set({ status: "invalid" }).where(eq(byokKey.id, identity.byok!.id))).pipe(
+  const invalidateByok = (id: string) => query((db) => db.update(byokKey).set({ status: "invalid" }).where(eq(byokKey.id, id))).pipe(
     Effect.tapError((error) => Effect.sync(() => console.error({ event: "byok_invalidation_error", ...logContext, errorName: errorName(error.cause) }))),
     Effect.ignore,
   );
@@ -295,8 +308,9 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
   // Start on the admitted route and fail over through the rest in priority
   // order. A request admitted to the user's own key is over the club
   // allowance and never falls back onto a club route. Within a club route, a
-  // refused key is followed by another random key. A request that ends
-  // without a response is settled here.
+  // refused key is followed by another random key; the user's own keys are
+  // tried in the order they set. A request that ends without a response is
+  // settled here.
   const attempts = decision.route === "byok"
     ? ["byok" as const]
     : [decision.route, ...routes.filter((candidate) => candidate !== decision.route)];
@@ -304,18 +318,19 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
     let upstream: Response | null = null;
     routes: for (const candidate of attempts) {
       const tried = new Set<string>();
-      while (tried.size < KEYS_PER_ROUTE && !signal.aborted) {
+      while (tried.size < keyLimit(candidate) && !signal.aborted) {
         const key = yield* nextKey(candidate, tried);
         if (!key) break;
-        tried.add(key);
-        const response = yield* send(candidate, key);
+        tried.add(key.id);
+        const response = yield* send(candidate, key.secret);
         // An unreachable upstream will not answer on another key either.
         if (!response) continue routes;
         void upstream?.body?.cancel().catch(() => { });
         upstream = response;
         route = candidate;
-        if (candidate === "byok" && (response.status === 401 || response.status === 403)) yield* invalidateByok;
-        if (!FAILOVER_STATUSES.includes(response.status)) break routes;
+        const refusedByok = candidate === "byok" && (response.status === 401 || response.status === 403);
+        if (refusedByok) yield* invalidateByok(key.id);
+        if (!FAILOVER_STATUSES.includes(response.status) && !refusedByok) break routes;
       }
     }
 
@@ -325,7 +340,7 @@ const handleChat = Effect.fn("chatCompletion")(function* (request: HttpServerReq
         return { kind: "aborted" } as const;
       }
       yield* settleNow("error");
-      const error = byokUnreadable && attempts.length === 1
+      const error = decision.route === "byok" && byokUnreadable === identity.byok.length
         ? chatError(502, "byok_unreadable", "Unable to use your personal Lumen key. Re-add it from Connections.", requestId)
         : chatError(502, "upstream_unreachable", "Unable to reach the upstream.", requestId);
       return { kind: "failed", error } as const;

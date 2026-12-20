@@ -3,6 +3,7 @@ import { Context, Effect, Layer } from "effect";
 import { HttpRouter, HttpServer } from "effect/http";
 import { Db, UsageCoordinator, WorkerEnv, WorkerExecution } from "../services";
 import { catalog } from "../upstreams";
+import { encryptSecret } from "../util/secret-box";
 import { inferenceRoutes, inferenceTiming } from "./inference";
 
 test.each([
@@ -98,6 +99,78 @@ test.each([
   } finally {
     fetch.mockRestore();
     if (model === "router-test-model") delete catalog[model];
+    await app.dispose();
+  }
+});
+
+test("personal Lumen keys are tried in order until one serves the request", async () => {
+  const model = "router-byok-model";
+  catalog[model] = { ...catalog["glm5.3-flash"]!, id: model, upstreams: [{ provider: "lumen", slug: "lumen-model" }] };
+  const encryptionKey = "test-encryption-key";
+  const stored = await Promise.all(["personal-1", "personal-2", "personal-3"].map(async (secret, index) => ({
+    id: `byok-${index + 1}`,
+    ciphertext: await encryptSecret(secret, encryptionKey),
+  })));
+  const invalidated: unknown[] = [];
+  const db = {
+    select: () => ({
+      from: () => ({
+        leftJoin: () => ({
+          where: () => ({ limit: async () => [{ keyId: "test-key", userId: "test-user", byokKeys: JSON.stringify(stored) }] }),
+        }),
+      }),
+    }),
+    update: () => ({ set: () => ({ where: async (condition: unknown) => { invalidated.push(condition); } }) }),
+  };
+  const window = { usedMicro: 0, limitMicro: 1000, startMs: 0, resetsInMs: 0 };
+  const snapshot = { fiveHour: window, weekly: window, pendingMicro: 0 };
+  const settledRoutes: string[] = [];
+  const services = Layer.mergeAll(
+    Layer.succeed(Db, db as unknown as Db["Service"]),
+    // No club Lumen keys, so the user's own keys are the only route.
+    Layer.succeed(WorkerEnv, { BYOK_ENCRYPTION_KEY: encryptionKey } as WorkerEnv["Service"]),
+    Layer.succeed(UsageCoordinator, {
+      admit: (input) => Effect.sync(() => {
+        expect(input.routes).toEqual(["byok"]);
+        return { decision: "admit", route: "byok", snapshot } as const;
+      }),
+      settle: (_userId, input) => Effect.sync(() => {
+        settledRoutes.push(input.route);
+        return snapshot;
+      }),
+      status: () => Effect.succeed(snapshot),
+    }),
+  );
+  const app = HttpRouter.toWebHandler(inferenceRoutes.pipe(Layer.provide(HttpServer.layerServices), Layer.provide(services)));
+  const used: string[] = [];
+  const fetch = spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+    const key = new Headers(init?.headers).get("authorization")!.replace("Bearer ", "");
+    used.push(key);
+    // The first key is rate limited, the second has been revoked.
+    if (key === "personal-1") return Response.json({ error: "rate limited, wait and retry" }, { status: 429 });
+    if (key === "personal-2") return Response.json({ error: "invalid key" }, { status: 401 });
+    const result = { model: "lumen-model", choices: [{ index: 0 }] };
+    return new Response(`data: ${JSON.stringify(result)}\n\ndata: [DONE]\n\n`, { headers: { "content-type": "text/event-stream" } });
+  });
+  const pending: Promise<unknown>[] = [];
+  const context = Context.make(WorkerExecution, { waitUntil(promise: Promise<unknown>) { pending.push(promise); } } as ExecutionContext);
+
+  try {
+    const response = await app.handler(new Request("https://router.test/inference/v1/chat/completions", {
+      method: "POST",
+      headers: { authorization: "Bearer test-key" },
+      body: JSON.stringify({ model, stream: true, messages: [] }),
+    }), context);
+    expect(response.status).toBe(200);
+    await response.text();
+    await Promise.all(pending);
+    expect(used).toEqual(["personal-1", "personal-2", "personal-3"]);
+    // Only the revoked key is marked invalid; a rate limit is temporary.
+    expect(invalidated).toHaveLength(1);
+    expect(settledRoutes).toEqual(["byok"]);
+  } finally {
+    fetch.mockRestore();
+    delete catalog[model];
     await app.dispose();
   }
 });

@@ -11,10 +11,13 @@ export interface ApiKeyIdentityValue {
   keyId: string;
   userId: string;
   limits: UsageLimits;
-  // The user's first active personal Lumen key, when one exists. The
-  // ciphertext is decrypted only if a request is actually routed to it.
-  byok: { id: string; ciphertext: string } | null;
+  // The user's active personal Lumen keys in the order they set. A request
+  // routed to them tries each in turn. A key's ciphertext is decrypted only
+  // when a request actually reaches it.
+  byok: ByokKeyRef[];
 }
+
+export interface ByokKeyRef { id: string; ciphertext: string }
 
 export class ApiKeyIdentity extends Context.Service<ApiKeyIdentity, ApiKeyIdentityValue>()("router/ApiKeyIdentity") { }
 
@@ -54,12 +57,26 @@ const makeApiKeyAuth = (allowUserSession: boolean) => HttpRouter.middleware()(
 export const apiKeyAuth = makeApiKeyAuth(false);
 export const userOrApiKeyAuth = makeApiKeyAuth(true);
 
-// The user's first active personal Lumen key in the order they set.
-const firstByokKey = (column: "id" | "ciphertext") => sql<string | null>`(
-  SELECT ${sql.raw(column)} FROM byok_key
-  WHERE user_id = ${apiKey.userId} AND status = 'active'
-  ORDER BY position ASC, created_at ASC LIMIT 1
+// The user's active personal Lumen keys in the order they set, as a JSON array.
+const activeByokKeys = sql<string | null>`(
+  SELECT json_group_array(json_object('id', id, 'ciphertext', ciphertext)) FROM (
+    SELECT id, ciphertext FROM byok_key
+    WHERE user_id = ${apiKey.userId} AND status = 'active'
+    ORDER BY position ASC, created_at ASC
+  )
 )`;
+
+const parseByokKeys = (raw: string | null | undefined): ByokKeyRef[] => {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((key): key is ByokKeyRef =>
+      typeof key?.id === "string" && typeof key?.ciphertext === "string");
+  } catch {
+    return [];
+  }
+};
 
 // Gates on a valid API key and resolves whose allowance the request draws on.
 export const inferenceKeyAuth = HttpRouter.middleware<{ provides: ApiKeyIdentity }>()(
@@ -73,8 +90,7 @@ export const inferenceKeyAuth = HttpRouter.middleware<{ provides: ApiKeyIdentity
           userId: apiKey.userId,
           fiveHourMicro: usageLimit.fiveHourMicro,
           weeklyMicro: usageLimit.weeklyMicro,
-          byokId: firstByokKey("id"),
-          byokCiphertext: firstByokKey("ciphertext"),
+          byokKeys: activeByokKeys,
         })
         .from(apiKey)
         .leftJoin(usageLimit, eq(usageLimit.userId, apiKey.userId))
@@ -89,7 +105,7 @@ export const inferenceKeyAuth = HttpRouter.middleware<{ provides: ApiKeyIdentity
           fiveHourMicro: row.fiveHourMicro ?? DEFAULT_FIVE_HOUR_LIMIT_MICRO,
           weeklyMicro: row.weeklyMicro ?? DEFAULT_WEEKLY_LIMIT_MICRO,
         },
-        byok: row.byokId && row.byokCiphertext ? { id: row.byokId, ciphertext: row.byokCiphertext } : null,
+        byok: parseByokKeys(row.byokKeys),
       });
     }).pipe(Effect.provideContext(services));
   }),

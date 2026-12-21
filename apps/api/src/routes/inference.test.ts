@@ -8,7 +8,7 @@ import { inferenceRoutes, inferenceTiming } from "./inference";
 
 test.each([
   { model: "router-test-model", firstRoute: "lumen", fallback: "sarvam", weights: { lumen: 70, sarvam: 30 } },
-  { model: "glm-5.3", firstRoute: "opencode-go", fallback: "lumen", weights: { lumen: 30, "opencode-go": 70 } },
+  { model: "glm-5.3", firstRoute: "opencode-go", fallback: "lumen", weights: { lumen: 50, "opencode-go": 50 } },
 ] as const)("$model uses the fallback when $firstRoute returns 429", async ({ model, firstRoute, fallback, weights }) => {
   if (model === "router-test-model") {
     catalog[model] = {

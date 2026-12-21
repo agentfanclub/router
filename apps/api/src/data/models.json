@@ -89,13 +89,13 @@
     "upstreams": [
       {
         "provider": "lumen",
-        "weight": 30,
+        "weight": 50,
         "cost": { "input": 1.321413, "output": 4.248318, "cache_read": 1.321413, "cache_write": 0 }
       },
       {
         "provider": "opencode-go",
         "slug": "glm-5.3",
-        "weight": 70,
+        "weight": 50,
         "cost": { "input": 1.4, "output": 4.4, "cache_read": 0.26, "cache_write": 0 }
       }
     ]

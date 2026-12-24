@@ -10,8 +10,8 @@ mock.module("cloudflare:workers", () => ({
 const { UserUsage } = await import("./user-usage");
 
 // Runs the Durable Object against in-memory SQLite. D1 is only a mirror of the
-// journal, so writes to it are accepted and dropped.
-function makeInstance() {
+// journal, so writes to it are accepted and dropped unless `batch` says otherwise.
+function makeInstance(batch: () => Promise<unknown[]> = async () => []) {
   const db = new Database(":memory:");
   const storage = {
     sql: {
@@ -24,11 +24,17 @@ function makeInstance() {
     transactionSync: (fn: () => void) => db.transaction(fn)(),
   };
   const statement = { bind: () => statement, run: async () => ({ success: true, results: [] }) };
-  const d1 = { prepare: () => statement, batch: async () => [] };
+  const d1 = { prepare: () => statement, batch };
   return new UserUsage({ storage } as unknown as DurableObjectState, { DB: d1 } as never);
 }
 
 const LIMITS = { fiveHourMicro: 10_000_000, weeklyMicro: 50_000_000 };
+
+function rows<T = { id: string; record: string }>(usage: InstanceType<typeof UserUsage>, query = `SELECT * FROM requests`): T[] {
+  return (usage as unknown as { all: (query: string) => T[] }).all(query);
+}
+
+const d1Down = async () => { throw new Error("D1 is down"); };
 
 function admit(usage: InstanceType<typeof UserUsage>, overrides: {
   routes?: UpstreamRoute[];
@@ -153,7 +159,8 @@ describe("settlement", () => {
   });
 
   test("an estimated upstream cost is recorded without charging the user", async () => {
-    const usage = makeInstance();
+    // With D1 down, the settled record stays in the journal.
+    const usage = makeInstance(d1Down);
     const requestId = crypto.randomUUID();
     await admit(usage, { requestId });
     const snapshot = await usage.settle({
@@ -162,9 +169,89 @@ describe("settlement", () => {
     });
     expect(snapshot.fiveHour.usedMicro).toBe(0);
     expect(snapshot.pendingMicro).toBe(0);
-    const [row] = (usage as unknown as { all: (query: string, ...params: unknown[]) => { record: string }[] })
-      .all(`SELECT record FROM requests WHERE id = ?`, requestId);
+    const [row] = rows(usage);
     expect(JSON.parse(row!.record)).toMatchObject({ chargeMicro: 0, costMicro: 7_000, estimated: true, status: "error" });
+  });
+});
+
+describe("journal", () => {
+  const settle = (usage: InstanceType<typeof UserUsage>, requestId: string) => usage.settle({
+    requestId, route: "lumen", usage: { inputTokens: 1, outputTokens: 1, cachedTokens: 0 },
+    chargeMicro: 100, costMicro: 100, status: "ok", durationMs: 1, limits: LIMITS,
+  });
+
+  test("a settled request is deleted once synced, and settling it again charges nothing", async () => {
+    const usage = makeInstance();
+    const requestId = crypto.randomUUID();
+    await admit(usage, { requestId });
+    expect(rows(usage)).toHaveLength(1);
+    await settle(usage, requestId);
+    expect(rows(usage)).toHaveLength(0);
+    expect((await settle(usage, requestId)).fiveHour.usedMicro).toBe(100);
+  });
+
+  test("a settled request is kept while D1 is down and deleted after a retry", async () => {
+    let down = true;
+    const usage = makeInstance(async () => down ? d1Down() : []);
+    await spend(usage, 100);
+    expect(rows(usage)).toHaveLength(1);
+    await usage.alarm();
+    expect(rows(usage)).toHaveLength(1);
+    down = false;
+    await usage.alarm();
+    expect(rows(usage)).toHaveLength(0);
+  });
+
+  test("a request that settles while its admission is syncing is synced again", async () => {
+    const writes: (() => void)[] = [];
+    const usage = makeInstance(() => new Promise((resolve) => writes.push(() => resolve([]))));
+    const requestId = crypto.randomUUID();
+    await admit(usage, { requestId });
+    const settled = settle(usage, requestId);
+    await Bun.sleep(0);
+    expect(writes).toHaveLength(1);
+    writes[0]!();
+    await Bun.sleep(0);
+    expect(writes).toHaveLength(2);
+    expect(rows(usage)).toHaveLength(1);
+    writes[1]!();
+    await settled;
+    expect(rows(usage)).toHaveLength(0);
+  });
+
+  test("a timed-out request can settle late for a day, then is deleted", async () => {
+    const usage = makeInstance();
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      const late = crypto.randomUUID();
+      await admit(usage, { requestId: late });
+      await admit(usage);
+      clock.mockReturnValue(start + 60 * 60 * 1000);
+      await usage.alarm();
+      await usage.alarm();
+      expect(rows(usage)).toHaveLength(2);
+      expect((await settle(usage, late)).fiveHour.usedMicro).toBe(100);
+      expect(rows(usage)).toHaveLength(1);
+      clock.mockReturnValue(start + 25 * 60 * 60 * 1000);
+      await usage.alarm();
+      expect(rows(usage)).toHaveLength(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("a sweep deletes settled rows retained by earlier versions", async () => {
+    const usage = makeInstance(d1Down);
+    await spend(usage, 100);
+    rows(usage, `UPDATE requests SET synced_version = version`);
+    expect(await usage.sweep()).toBe(0);
+    expect(rows(usage)).toHaveLength(0);
+  });
+
+  test("unsynced rows are found through the index", () => {
+    const plan = rows<{ detail: string }>(makeInstance(), `EXPLAIN QUERY PLAN SELECT * FROM requests WHERE version > synced_version LIMIT 20`);
+    expect(plan[0]!.detail).toContain("requests_unsynced");
   });
 });
 

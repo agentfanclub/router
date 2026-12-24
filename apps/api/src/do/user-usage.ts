@@ -59,7 +59,8 @@ const FIVE_HOUR_MS = 5 * 60 * 60 * 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const RESERVATION_TTL_MS = 15 * 60 * 1000;
 const SESSION_STICKINESS_MS = 60 * 60 * 1000;
-const LOG_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+// How long a request that timed out unsettled can still be settled.
+const LATE_SETTLEMENT_MS = 24 * 60 * 60 * 1000;
 const SYNC_RETRY_MS = 30_000;
 // Journal records written to D1 per batch, and batches per sync. Each record
 // is five statements, which keeps a sync within D1's per-invocation limit.
@@ -98,11 +99,14 @@ interface RequestRow {
  *
  * Windows advance only on traffic: the first admission after a window expires
  * re-anchors it, so an idle user keeps their window until they return. The
- * alarm only sweeps expired reservations and retries log syncs.
+ * alarm only sweeps expired state and retries log syncs.
  *
  * Every public method mutates storage synchronously before its first await,
- * so the input gate makes each one atomic. The `requests` table is a journal
- * that is mirrored to D1 and retried until synced.
+ * so the input gate makes each one atomic.
+ *
+ * The `requests` table is an outbox, not a history: a row is mirrored to D1,
+ * retried until synced, and deleted once it is both settled and synced. Reads
+ * are billed per row scanned, so it must stay small.
  */
 export class UserUsage extends DurableObject<ApiEnv> {
   private syncing: Promise<void> | undefined;
@@ -145,15 +149,25 @@ export class UserUsage extends DurableObject<ApiEnv> {
   }
 
   async alarm(): Promise<void> {
+    await this.sweep();
+  }
+
+  // Drops expired state and retries log syncs. Safe to call at any time.
+  // Returns how many journal rows remain.
+  async sweep(): Promise<number> {
     const now = Date.now();
     this.sweepReservations(now);
     this.exec(`DELETE FROM session_routes WHERE updated_at_ms < ?`, now - SESSION_STICKINESS_MS);
+    // Syncing deletes settled rows. This drops timed-out requests that never
+    // settled, and settled rows kept by versions that retained them.
     this.exec(
-      `DELETE FROM requests WHERE synced_version = version AND json_extract(record, '$.status') != 'pending' AND json_extract(record, '$.createdAt') < ?`,
-      now - LOG_RETENTION_MS,
+      `DELETE FROM requests WHERE synced_version = version
+       AND (settled = 1 OR (json_extract(record, '$.status') != 'pending' AND json_extract(record, '$.createdAt') < ?))`,
+      now - LATE_SETTLEMENT_MS,
     );
     await this.syncLogs();
     await this.syncAlarm();
+    return this.one<{ total: number }>(`SELECT COUNT(*) AS total FROM requests`)!.total;
   }
 
   private decideAdmission(input: AdmitInput): AdmitResult {
@@ -301,7 +315,13 @@ export class UserUsage extends DurableObject<ApiEnv> {
           const rows = this.unsyncedRequests();
           if (rows.length === 0) return;
           await d1.batch(rows.flatMap((row) => usageWriteStatements(d1, parseRecord(row.record))));
-          for (const row of rows) this.exec(`UPDATE requests SET synced_version = ? WHERE id = ?`, row.version, row.id);
+          for (const row of rows) {
+            // A settled row never changes again, so D1 now has its final
+            // version. An unsettled one may have settled during the write; its
+            // newer version is synced by the next batch.
+            if (row.settled) this.exec(`DELETE FROM requests WHERE id = ?`, row.id);
+            else this.exec(`UPDATE requests SET synced_version = ? WHERE id = ?`, row.version, row.id);
+          }
         }
         // A backlog continues in the next invocation.
         await this.scheduleAlarm(Date.now());
@@ -391,6 +411,8 @@ export class UserUsage extends DurableObject<ApiEnv> {
       five_hour_start INTEGER NOT NULL,
       weekly_start INTEGER NOT NULL
     )`);
+    // Finds unsynced rows without scanning the synced ones.
+    this.exec(`CREATE INDEX IF NOT EXISTS requests_unsynced ON requests (id) WHERE version > synced_version`);
   }
 
   private exec(query: string, ...params: (string | number)[]): void {

@@ -22,7 +22,7 @@ function Login() {
   const search = Route.useSearch();
   const callbackURL = signInReturn(search.returnTo);
   const errorCallbackURL = `/login?${new URLSearchParams({ returnTo: callbackURL })}`;
-  const [netid, setNetid] = useState("");
+  const [identifier, setIdentifier] = useState("");
   const [sent, setSent] = useState(false);
   const [otp, setOtp] = useState<string[]>(Array(6).fill(""));
   const otpInputs = useRef<(HTMLInputElement | null)[]>([]);
@@ -30,7 +30,9 @@ function Login() {
   const [error, setError] = useState(search.error === "account_not_linked"
     ? "An account already exists for this email. Sign in with an email link or code."
     : search.error ? "Sign-in failed. Please try again." : "");
-  const email = `${netid.trim().toLowerCase()}@illinois.edu`;
+  const login = identifier.trim().toLowerCase();
+  const isEmail = login.includes("@");
+  const email = isEmail ? login : `${login}@illinois.edu`;
 
   function enterDigits(value: string, index: number) {
     const digits = value.replace(/\D/g, "").slice(0, 6);
@@ -121,8 +123,8 @@ function Login() {
             <form onSubmit={send} className="mt-6 space-y-4">
               <label htmlFor="netid" className="sr-only">Illinois NetID</label>
               <div className="flex items-center rounded-[5px] border border-neutral-300 bg-linear-to-b from-neutral-50 to-white shadow-[inset_0_1px_2px_rgb(0_0_0_/_3%)] focus-within:border-neutral-500 ">
-                <input id="netid" name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} required pattern="[a-zA-Z][a-zA-Z0-9]*" title="Enter just your NetID, without @illinois.edu" value={netid} onChange={(event) => setNetid(event.target.value)} disabled={busy} aria-describedby="email-domain" className="min-w-0 flex-1 bg-transparent py-2.5 pl-3 text-sm outline-none placeholder:text-neutral-400" placeholder="netid" />
-                <span id="email-domain" className="pr-3 text-[13px] text-neutral-400">@illinois.edu</span>
+                <input id="netid" name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} required pattern={isEmail ? undefined : "[a-zA-Z][a-zA-Z0-9]*"} value={identifier} onChange={(event) => setIdentifier(event.target.value)} disabled={busy} aria-describedby={isEmail ? undefined : "email-domain"} className="min-w-0 flex-1 bg-transparent py-2.5 pl-3 text-sm outline-none placeholder:text-neutral-400" placeholder="netid" />
+                {!isEmail && <span id="email-domain" className="pr-3 text-[13px] text-neutral-400">@illinois.edu</span>}
               </div>
               <div className="flex justify-end">
                 <Button type="submit" arrow loading={busy}>Continue</Button>
@@ -171,7 +173,7 @@ function Login() {
             </div>
             <p id="code-expiry" className="text-xs text-neutral-400">The link and code expire in 5 minutes.</p>
             <div className="flex items-center justify-between gap-4">
-              <button type="button" disabled={busy} onClick={() => { setSent(false); setNetid(""); setError(""); setOtp(Array(6).fill("")); }} className="cursor-pointer text-xs text-neutral-500 underline decoration-neutral-300 underline-offset-4 transition-colors enabled:hover:text-neutral-900 enabled:hover:decoration-neutral-700 disabled:cursor-default disabled:opacity-50 motion-reduce:transition-none">Try another email</button>
+              <button type="button" disabled={busy} onClick={() => { setSent(false); setIdentifier(""); setError(""); setOtp(Array(6).fill("")); }} className="cursor-pointer text-xs text-neutral-500 underline decoration-neutral-300 underline-offset-4 transition-colors enabled:hover:text-neutral-900 enabled:hover:decoration-neutral-700 disabled:cursor-default disabled:opacity-50 motion-reduce:transition-none">Try another email</button>
               <Button type="submit" arrow loading={busy}>Sign in</Button>
             </div>
           </form>

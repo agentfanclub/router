@@ -12,12 +12,27 @@ export function isIllinoisEmail(email: string) {
   return /^[a-z][a-z0-9]*@illinois\.edu$/i.test(email);
 }
 
+export const magicLinkTokenStorage = "hashed";
+
+export function authDatabase(db: D1Database) {
+  return drizzleAdapter(drizzle(db, { schema }), {
+    provider: "sqlite",
+    schema,
+    transaction: false,
+  });
+}
+
 export function createAuth(env: ApiEnv) {
-  const resend = new Resend(env.RESEND_API_KEY);
-  const sendEmail = async (email: string, subject: string, text: string) => {
-    if (!isIllinoisEmail(email)) {
+  const approvedEmails = new Set(env.APPROVED_GUEST_EMAILS?.toLowerCase().split(/[\s,]+/).filter(Boolean));
+  const isApprovedEmail = (email: string) => isIllinoisEmail(email) || approvedEmails.has(email.toLowerCase());
+  const requireApprovedEmail = (email: string) => {
+    if (!isApprovedEmail(email)) {
       throw new APIError("BAD_REQUEST", { message: "Use your Illinois NetID email." });
     }
+  };
+  const resend = new Resend(env.RESEND_API_KEY);
+  const sendEmail = async (email: string, subject: string, text: string) => {
+    requireApprovedEmail(email);
     const { error } = await resend.emails.send({
       from: env.RESEND_FROM_EMAIL,
       to: email,
@@ -78,11 +93,7 @@ export function createAuth(env: ApiEnv) {
       },
     },
     trustedOrigins: [new URL(env.BETTER_AUTH_URL).origin],
-    database: drizzleAdapter(drizzle(env.DB, { schema }), {
-      provider: "sqlite",
-      schema,
-      transaction: false,
-    }),
+    database: authDatabase(env.DB),
     rateLimit: { enabled: false },
     advanced: {
       disableOriginCheck: false,
@@ -109,9 +120,7 @@ export function createAuth(env: ApiEnv) {
 
         for (const field of ["email", "newEmail"]) {
           const email = ctx.body?.[field];
-          if (typeof email === "string" && !isIllinoisEmail(email)) {
-            throw new APIError("BAD_REQUEST", { message: "Use your Illinois NetID email." });
-          }
+          if (typeof email === "string") requireApprovedEmail(email);
         }
       }),
     },
@@ -119,16 +128,12 @@ export function createAuth(env: ApiEnv) {
       user: {
         create: {
           before: async (user) => {
-            if (!isIllinoisEmail(user.email)) {
-              throw new APIError("BAD_REQUEST", { message: "Use your Illinois NetID email." });
-            }
+            requireApprovedEmail(user.email);
           }
         },
         update: {
           before: async (user) => {
-            if (user.email && !isIllinoisEmail(user.email)) {
-              throw new APIError("BAD_REQUEST", { message: "Use your Illinois NetID email." });
-            }
+            if (user.email) requireApprovedEmail(user.email);
           }
         },
       },
@@ -137,7 +142,7 @@ export function createAuth(env: ApiEnv) {
       magicLink({
         disableSignUp: false,
         expiresIn: 300,
-        storeToken: "hashed",
+        storeToken: magicLinkTokenStorage,
         sendMagicLink: async ({ email, url, token }, ctx) => {
           if (!ctx) throw new APIError("INTERNAL_SERVER_ERROR");
 

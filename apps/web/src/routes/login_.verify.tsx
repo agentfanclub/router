@@ -30,9 +30,8 @@ function VerifyLink() {
         <img src="/agent-fan-club.png" alt="Agent fan club" className="mb-7 -ml-2 h-auto w-40" />
         <h1 id="verify-title" className="text-xl font-medium tracking-tight">{token ? "Confirm your sign-in" : "This sign-in link is incomplete"}</h1>
         <p className="mt-1 text-[13px] leading-5 text-neutral-500">
-          {token ? "You opened a sign-in link from your email. Click below to finish signing in to Router." : "Request a new link to sign in."}
+          {token ? "Click below to finish signing in to Router." : "Request a new link to sign in."}
         </p>
-        {token && <p className="mt-3 text-xs leading-5 text-neutral-400">Your link expires 5 minutes after the email was sent.</p>}
         <div className="mt-9 flex justify-end">
           {token ? (
             <Button arrow loading={busy} onClick={signIn}>Confirm and sign in</Button>

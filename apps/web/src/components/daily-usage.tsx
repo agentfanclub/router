@@ -3,6 +3,7 @@ import { useId, useMemo, useRef, useState } from "react";
 import { formatTokens } from "../lib/format";
 
 const modelColors: Record<string, string> = {
+  "glm-5.4": "#e55934",
   "glm-5.3": "#ef8f36",
   "glm5.3-flash": "#ffbf00",
   "deepseek-v4.1-flash": "#dd72f8",

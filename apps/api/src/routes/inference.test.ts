@@ -8,7 +8,7 @@ import { inferenceRoutes, inferenceTiming } from "./inference";
 
 test.each([
   { model: "router-test-model", firstRoute: "lumen", fallback: "sarvam", weights: { lumen: 70, sarvam: 30 } },
-  { model: "glm-5.3", firstRoute: "opencode-go", fallback: "lumen", weights: { lumen: 50, "opencode-go": 50 } },
+  { model: "router-opencode-test-model", firstRoute: "opencode-go", fallback: "lumen", weights: { lumen: 50, "opencode-go": 50 } },
 ] as const)("$model uses the fallback when $firstRoute returns 429", async ({ model, firstRoute, fallback, weights }) => {
   if (model === "router-test-model") {
     catalog[model] = {
@@ -17,6 +17,15 @@ test.each([
       upstreams: [
         { provider: "lumen", slug: "lumen-model", weight: 70 },
         { provider: "sarvam", slug: "glm5.3-flash", weight: 30 },
+      ],
+    };
+  } else {
+    catalog[model] = {
+      ...catalog["glm-5.3"]!,
+      id: model,
+      upstreams: [
+        { provider: "lumen", slug: "glm-5.3", weight: 50 },
+        { provider: "opencode-go", slug: "glm-5.3", weight: 50 },
       ],
     };
   }
@@ -98,7 +107,7 @@ test.each([
     expect(fetch).toHaveBeenCalledTimes(4);
   } finally {
     fetch.mockRestore();
-    if (model === "router-test-model") delete catalog[model];
+    delete catalog[model];
     await app.dispose();
   }
 });
@@ -220,19 +229,19 @@ test("non-streaming requests are folded from the upstream stream and billed from
   const { app, call, settle } = singleRouteApp(settled);
   const usage = { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 };
   const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response([
-    `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.3", choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "hm" } }] })}`,
-    `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.3", choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] })}`,
-    `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.3", choices: [], usage })}`,
+    `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.4", choices: [{ index: 0, delta: { role: "assistant", reasoning_content: "hm" } }] })}`,
+    `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.4", choices: [{ index: 0, delta: { content: "hi" }, finish_reason: "stop" }] })}`,
+    `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.4", choices: [], usage })}`,
     "data: [DONE]",
   ].join("\n\n") + "\n\n", { headers: { "content-type": "text/event-stream" } }));
   try {
-    const response = await call({ model: "glm-5.3", messages: [] });
+    const response = await call({ model: "glm-5.4", messages: [] });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({
       id: "c1",
       object: "chat.completion",
       created: 1,
-      model: "glm-5.3",
+      model: "glm-5.4",
       choices: [{ index: 0, message: { role: "assistant", content: "hi", reasoning_content: "hm" }, logprobs: null, finish_reason: "stop" }],
       usage,
     });
@@ -253,7 +262,7 @@ test("a non-streaming request whose upstream stream fails ends with an error obj
     { headers: { "content-type": "text/event-stream" } },
   ));
   try {
-    const response = await call({ model: "glm-5.3", messages: [], stream: false });
+    const response = await call({ model: "glm-5.4", messages: [], stream: false });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ error: { message: "overloaded", type: "server_error", code: null, param: null } });
     await settle();
@@ -267,10 +276,10 @@ test("a non-streaming request whose upstream stream fails ends with an error obj
 test("an upstream that answers a non-streaming request with JSON is passed through", async () => {
   const settled: { status: string; usage: unknown }[] = [];
   const { app, call, settle } = singleRouteApp(settled);
-  const result = { id: "c1", object: "chat.completion", model: "glm-5.3", choices: [], usage: { prompt_tokens: 1, completion_tokens: 2 } };
+  const result = { id: "c1", object: "chat.completion", model: "glm-5.4", choices: [], usage: { prompt_tokens: 1, completion_tokens: 2 } };
   const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(result));
   try {
-    const response = await call({ model: "glm-5.3", messages: [] });
+    const response = await call({ model: "glm-5.4", messages: [] });
     expect(await response.json()).toEqual(result);
     await settle();
     expect(settled).toEqual([{ status: "ok", usage: { inputTokens: 1, outputTokens: 2, cachedTokens: 0 } }]);
@@ -282,25 +291,36 @@ test("an upstream that answers a non-streaming request with JSON is passed throu
 
 describe("slow upstreams", () => {
   const defaults = { ...inferenceTiming };
+  const twoRouteModel = "router-slow-two-route";
   beforeEach(() => {
     inferenceTiming.commitGraceMs = 20;
     inferenceTiming.keepaliveMs = 30;
+    catalog[twoRouteModel] = {
+      ...catalog["glm-5.4"]!,
+      id: twoRouteModel,
+      upstreams: [
+        { provider: "lumen", slug: "glm-5.4", weight: 50 },
+        { provider: "opencode-go", slug: "glm-5.3", weight: 50 },
+      ],
+    };
   });
   afterEach(() => {
     Object.assign(inferenceTiming, defaults);
+    delete catalog[twoRouteModel];
   });
 
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   const usage = { prompt_tokens: 10, completion_tokens: 20, total_tokens: 30 };
-  const events = [
-    `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.3", choices: [{ index: 0, delta: { role: "assistant", content: "hi" } }] })}`,
-    `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.3", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`,
-    `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.3", choices: [], usage })}`,
+  const makeEvents = (model: string) => [
+    `data: ${JSON.stringify({ id: "c1", created: 1, model, choices: [{ index: 0, delta: { role: "assistant", content: "hi" } }] })}`,
+    `data: ${JSON.stringify({ id: "c1", created: 1, model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`,
+    `data: ${JSON.stringify({ id: "c1", created: 1, model, choices: [], usage })}`,
     "data: [DONE]",
   ].map((event) => event + "\n\n");
+  const events = makeEvents("glm-5.4");
   const sse = (text: string) => new Response(text, { headers: { "content-type": "text/event-stream" } });
   const keepalives = (text: string) => /^(: keep-alive\n\n)*/.exec(text)![0].length / ": keep-alive\n\n".length;
-  // Club keys on both GLM-5.3 routes, admitted to OpenCode Go first.
+  // Club keys on both routes, admitted to OpenCode Go first.
   const twoRoutes = { env: { LUMEN_API_KEYS: "lumen-key", OPENCODE_GO_API_KEY: "go-key" }, route: "opencode-go" as const };
 
   test("a streaming client is committed to a 200 and kept alive until the upstream answers", async () => {
@@ -311,7 +331,7 @@ describe("slow upstreams", () => {
       return sse(events.join(""));
     });
     try {
-      const response = await call({ model: "glm-5.3", messages: [], stream: true });
+      const response = await call({ model: "glm-5.4", messages: [], stream: true });
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toBe("text/event-stream");
       const text = await response.text();
@@ -342,7 +362,7 @@ describe("slow upstreams", () => {
       },
     }), { headers: { "content-type": "text/event-stream" } }));
     try {
-      const response = await call({ model: "glm-5.3", messages: [], stream: true, stream_options: { include_usage: true } });
+      const response = await call({ model: "glm-5.4", messages: [], stream: true, stream_options: { include_usage: true } });
       expect(response.status).toBe(200);
       const text = await response.text();
       const parts = text.split("\n\n").filter(Boolean);
@@ -369,11 +389,11 @@ describe("slow upstreams", () => {
       return sse(events.join(""));
     });
     try {
-      const response = await call({ model: "glm-5.3", messages: [], stream: true, stream_options: { include_usage: true } });
+      const response = await call({ model: twoRouteModel, messages: [], stream: true, stream_options: { include_usage: true } });
       expect(response.status).toBe(200);
       const text = await response.text();
       expect(keepalives(text)).toBeGreaterThanOrEqual(2);
-      expect(text.replace(/^(: keep-alive\n\n)*/, "")).toBe(events.join(""));
+      expect(text.replace(/^(: keep-alive\n\n)*/, "")).toBe(makeEvents(twoRouteModel).join(""));
       expect(fetch).toHaveBeenCalledTimes(2);
       await settle();
       expect(settled).toEqual([{ status: "ok", usage: { inputTokens: 10, outputTokens: 20, cachedTokens: 0 } }]);
@@ -394,7 +414,7 @@ describe("slow upstreams", () => {
         : Response.json({ error: { message: "rate limited", type: "rate_limit_error", code: "rate_limited" } }, { status: 429 });
     });
     try {
-      const response = await call({ model: "glm-5.3", messages: [], stream: true });
+      const response = await call({ model: twoRouteModel, messages: [], stream: true });
       expect(response.status).toBe(200);
       const text = await response.text();
       expect(keepalives(text)).toBeGreaterThanOrEqual(1);
@@ -417,7 +437,7 @@ describe("slow upstreams", () => {
       throw new TypeError("network down");
     });
     try {
-      const response = await call({ model: "glm-5.3", messages: [], stream: true });
+      const response = await call({ model: "glm-5.4", messages: [], stream: true });
       expect(response.status).toBe(200);
       const text = await response.text();
       const error = { error: { message: "Unable to reach the upstream.", type: "server_error", code: "upstream_unreachable", param: null } };
@@ -441,7 +461,7 @@ describe("slow upstreams", () => {
       });
     }));
     try {
-      const response = await call({ model: "glm-5.3", messages: [], stream: true });
+      const response = await call({ model: "glm-5.4", messages: [], stream: true });
       expect(response.status).toBe(200);
       const reader = response.body!.getReader();
       expect(new TextDecoder().decode((await reader.read()).value)).toBe(": keep-alive\n\n");
@@ -463,7 +483,7 @@ describe("slow upstreams", () => {
     const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => Response.json(error, { status: 400 }));
     try {
       for (const stream of [true, false]) {
-        const response = await call({ model: "glm-5.3", messages: [], stream });
+        const response = await call({ model: "glm-5.4", messages: [], stream });
         expect(response.status).toBe(400);
         expect(await response.json()).toEqual(error);
       }
@@ -483,7 +503,7 @@ describe("slow upstreams", () => {
       return sse(events.join(""));
     });
     try {
-      const response = await call({ model: "glm-5.3", messages: [] });
+      const response = await call({ model: "glm-5.4", messages: [] });
       expect(response.status).toBe(200);
       expect(response.headers.get("content-type")).toBe("application/json");
       const text = await response.text();
@@ -510,7 +530,7 @@ describe("slow upstreams", () => {
       return new Response("upstream exploded", { status: 503 });
     });
     try {
-      const response = await call({ model: "glm-5.3", messages: [] });
+      const response = await call({ model: "glm-5.4", messages: [] });
       expect(response.status).toBe(200);
       expect(await response.json()).toEqual({ error: { message: "upstream exploded", type: "server_error", code: "upstream_error", param: null } });
       await settle();
@@ -524,7 +544,7 @@ describe("slow upstreams", () => {
 
 describe("stream interruptions", () => {
   const encoder = new TextEncoder();
-  const first = `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.3", choices: [{ index: 0, delta: { role: "assistant", content: "hi" } }] })}\n\n`;
+  const first = `data: ${JSON.stringify({ id: "c1", created: 1, model: "glm-5.4", choices: [{ index: 0, delta: { role: "assistant", content: "hi" } }] })}\n\n`;
   const interruptions = (log: ReturnType<typeof spyOn>) =>
     log.mock.calls.filter(([entry]) => (entry as { event?: string } | undefined)?.event === "upstream_stream_interrupted");
 
@@ -543,7 +563,7 @@ describe("stream interruptions", () => {
       },
     }), { headers: { "content-type": "text/event-stream" } }));
     try {
-      const response = await call({ model: "glm-5.3", messages: [], stream: true });
+      const response = await call({ model: "glm-5.4", messages: [], stream: true });
       expect(response.status).toBe(200);
       const reader = response.body!.getReader();
       expect(new TextDecoder().decode((await reader.read()).value)).toBe(first);
@@ -570,7 +590,7 @@ describe("stream interruptions", () => {
       },
     }), { headers: { "content-type": "text/event-stream" } }));
     try {
-      const response = await call({ model: "glm-5.3", messages: [], stream: true });
+      const response = await call({ model: "glm-5.4", messages: [], stream: true });
       expect(response.status).toBe(200);
       await response.text().catch(() => { });
       await settle();

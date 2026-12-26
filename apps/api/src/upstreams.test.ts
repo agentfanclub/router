@@ -2,16 +2,24 @@ import { expect, test } from "bun:test";
 import { catalog, publicCatalog, upstreamKeys, upstreams } from "./upstreams";
 import { parseOpenAiUsage } from "./util/usage";
 
-test("GLM-5.3 offers OpenCode Go after Lumen with a separate public price", () => {
+test("GLM-5.3 uses OpenCode Go with a separate public price", () => {
   const model = catalog["glm-5.3"]!;
-  expect(model.upstreams.map(({ provider, weight }) => [provider, weight])).toEqual([["lumen", 50], ["opencode-go", 50]]);
-  expect(model.upstreams[1]?.slug).toBe("glm-5.3");
-  expect(model.upstreams[0]?.cost).toEqual({ input: 1.321413, output: 4.248318, cache_read: 1.321413, cache_write: 0 });
+  expect(model.upstreams).toEqual([
+    { provider: "opencode-go", slug: "glm-5.3", cost: { input: 1.4, output: 4.4, cache_read: 0.26, cache_write: 0 } },
+  ]);
   expect(publicCatalog["glm-5.3"]?.cost).toEqual({ input: 0.6607065, output: 2.124159, cache_read: 0.6607065, cache_write: 0 });
-  expect(publicCatalog["glm-5.3"]?.previous_cost).toEqual(model.upstreams[0]?.cost);
+  expect(publicCatalog["glm-5.3"]?.previous_cost).toEqual({ input: 1.321413, output: 4.248318, cache_read: 1.321413, cache_write: 0 });
   expect(upstreams["opencode-go"].authHeaders("test-key")).toEqual({ authorization: "Bearer test-key" });
   expect(upstreamKeys({} as Parameters<typeof upstreamKeys>[0], "opencode-go")).toEqual([]);
   expect(parseOpenAiUsage({ prompt_tokens: 10, completion_tokens: 1, cost: 0 })?.reportedCostMicro).toBe(0);
+});
+
+test("GLM-5.4 uses Lumen only and DeepSeek V4 Flash is removed", () => {
+  const model = catalog["glm-5.4"]!;
+  expect(model.upstreams).toEqual([{ provider: "lumen" }]);
+  expect(model.limit).toEqual({ context: 1048576, output: 131072 });
+  expect(publicCatalog["glm-5.4"]?.cost).toEqual({ input: 1.29, output: 4.18, cache_read: 0.24, cache_write: 1.2 });
+  expect(catalog["deepseek-v4-flash"]).toBeUndefined();
 });
 
 test("Sarvam uses v2 and subscription-key authentication for both models", () => {

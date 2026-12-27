@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { catalog, publicCatalog, upstreamKeys, upstreams } from "./upstreams";
-import { parseOpenAiUsage } from "./util/usage";
+import { catalog, pickClubUpstream, publicCatalog, upstreamKeys, upstreams, type UpstreamId } from "./upstreams";
+import { deriveSessionId, parseOpenAiUsage } from "./util/usage";
 
 test("GLM-5.3 uses OpenCode Go with a separate public price", () => {
   const model = catalog["glm-5.3"]!;
@@ -49,4 +49,15 @@ test("Sarvam preserves explicit token limits and reasoning effort", () => {
   };
   upstreams.sarvam.prepareBody?.(body);
   expect(body).toEqual({ model: "glm5.3-flash", max_tokens: 64, reasoning_effort: "high" });
+});
+
+test("weights split sessions proportionally and a weight change moves only the difference", () => {
+  const sessions = Array.from({ length: 20_000 }, (_, i) => deriveSessionId([{ role: "user", content: `Question ${i}` }]));
+  const routes: UpstreamId[] = ["lumen", "sarvam"];
+  const pick = (lumen: number) => sessions.map((id) => pickClubUpstream(id, routes, { lumen, sarvam: 100 - lumen }));
+  const before = pick(70);
+  const after = pick(80);
+  expect(before.filter((route) => route === "lumen").length / sessions.length).toBeCloseTo(0.7, 2);
+  expect(before.filter((route, i) => route !== after[i]).length / sessions.length).toBeCloseTo(0.1, 2);
+  expect(pick(70)).toEqual(before);
 });

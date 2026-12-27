@@ -58,7 +58,6 @@ export interface SettleInput {
 const FIVE_HOUR_MS = 5 * 60 * 60 * 1000;
 const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const RESERVATION_TTL_MS = 15 * 60 * 1000;
-const SESSION_STICKINESS_MS = 60 * 60 * 1000;
 // How long a request that timed out unsettled can still be settled.
 const LATE_SETTLEMENT_MS = 24 * 60 * 60 * 1000;
 const SYNC_RETRY_MS = 30_000;
@@ -89,9 +88,8 @@ interface RequestRow {
 }
 
 /**
- * Per-user usage state: two tumbling cost windows (five hours and a week),
- * reservations for in-flight requests, and per-session route stickiness for
- * prompt-cache affinity.
+ * Per-user usage state: two tumbling cost windows (five hours and a week) and
+ * reservations for in-flight requests.
  *
  * Limits guarantee at least the allowance: a request is admitted while spend
  * plus in-flight reservations is under the limit, so the last request in a
@@ -157,7 +155,6 @@ export class UserUsage extends DurableObject<ApiEnv> {
   async sweep(): Promise<number> {
     const now = Date.now();
     this.sweepReservations(now);
-    this.exec(`DELETE FROM session_routes WHERE updated_at_ms < ?`, now - SESSION_STICKINESS_MS);
     // Syncing deletes settled rows. This drops timed-out requests that never
     // settled, and settled rows kept by versions that retained them.
     this.exec(
@@ -188,11 +185,7 @@ export class UserUsage extends DurableObject<ApiEnv> {
       // Over the club allowance, the user's own key still serves.
       route = hasByok ? "byok" : null;
     } else {
-      // Stay on the session's current route so prompt caches stay warm.
-      const sticky = this.stickyRoute(input.sessionId, now);
-      route = sticky && sticky !== "byok" && clubRoutes.includes(sticky)
-        ? sticky
-        : pickClubUpstream(clubRoutes, input.upstreamWeights) ?? "byok";
+      route = pickClubUpstream(input.sessionId, clubRoutes, input.upstreamWeights) ?? "byok";
     }
 
     if (!route) {
@@ -207,15 +200,6 @@ export class UserUsage extends DurableObject<ApiEnv> {
         `INSERT INTO reservations (id, route, cost_micro, expires_at_ms) VALUES (?, ?, ?, ?)`,
         input.requestId, route, reservedMicro, now + RESERVATION_TTL_MS,
       );
-      // The user's own key is never sticky: club routes win traffic back as
-      // soon as they can serve it.
-      if (route !== "byok") {
-        this.exec(
-          `INSERT INTO session_routes (session_id, route, updated_at_ms) VALUES (?, ?, ?)
-           ON CONFLICT (session_id) DO UPDATE SET route = excluded.route, updated_at_ms = excluded.updated_at_ms`,
-          input.sessionId, route, now,
-        );
-      }
     });
     return { decision: "admit", route, snapshot };
   }
@@ -361,14 +345,6 @@ export class UserUsage extends DurableObject<ApiEnv> {
     };
   }
 
-  private stickyRoute(sessionId: string, now: number): UpstreamRoute | null {
-    const row = this.one<{ route: UpstreamRoute; updated_at_ms: number }>(
-      `SELECT route, updated_at_ms FROM session_routes WHERE session_id = ?`,
-      sessionId,
-    );
-    return row && now - row.updated_at_ms <= SESSION_STICKINESS_MS ? row.route : null;
-  }
-
   // Wakes for the next reservation expiry, or soon if logs are unsynced.
   private async syncAlarm(): Promise<void> {
     const times: number[] = [];
@@ -397,11 +373,8 @@ export class UserUsage extends DurableObject<ApiEnv> {
       cost_micro INTEGER NOT NULL,
       expires_at_ms INTEGER NOT NULL
     )`);
-    this.exec(`CREATE TABLE IF NOT EXISTS session_routes (
-      session_id TEXT PRIMARY KEY,
-      route TEXT NOT NULL,
-      updated_at_ms INTEGER NOT NULL
-    )`);
+    // Earlier versions stored each session's route.
+    this.exec(`DROP TABLE IF EXISTS session_routes`);
     this.exec(`CREATE TABLE IF NOT EXISTS requests (
       id TEXT PRIMARY KEY,
       record TEXT NOT NULL,

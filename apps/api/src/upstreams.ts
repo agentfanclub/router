@@ -65,7 +65,7 @@ interface ModelUpstream {
   provider: UpstreamId;
   // The provider's model slug. Defaults to the requested public ID.
   slug?: string;
-  // Relative weight for the first attempt when there is no eligible saved route.
+  // Relative share of sessions that try this upstream first.
   weight?: number;
   // What the provider charges the club, when it differs from the public price.
   cost?: ModelCost;
@@ -100,13 +100,18 @@ export function modelUpstream(model: CatalogModel, route: UpstreamRoute): ModelU
   return model.upstreams.find((entry) => entry.provider === provider);
 }
 
-export function pickClubUpstream(routes: UpstreamId[], weights?: UpstreamWeights): UpstreamId | undefined {
+// Picks the upstream a session tries first, in proportion to the weights. The
+// choice depends only on the session ID, so a session keeps its upstream, and
+// its warm prompt cache, without anything being stored.
+export function pickClubUpstream(sessionId: string, routes: UpstreamId[], weights?: UpstreamWeights): UpstreamId | undefined {
   if (!weights || routes.length < 2) return routes[0];
 
   const total = routes.reduce((sum, route) => sum + (weights[route] ?? 0), 0);
   if (total === 0) return routes[0];
 
-  let remaining = Math.random() * total;
+  // Session IDs are `ses_` and hex digits of a hash (see deriveSessionId), so
+  // the first eight are a uniform 32-bit number.
+  let remaining = parseInt(sessionId.slice(4, 12), 16) / 2 ** 32 * total;
   let lastWeightedRoute: UpstreamId | undefined;
   for (const route of routes) {
     const weight = weights[route] ?? 0;

@@ -106,27 +106,14 @@ describe("admission", () => {
     expect((await usage.status(LIMITS)).pendingMicro).toBe(0);
   });
 
-  test("a session stays on its route while that route is available", async () => {
-    const usage = makeInstance();
-    const sessionId = "ses_0123456789abcdef";
-    await admit(usage, { sessionId, routes: ["sarvam"] });
-    expect(await admit(usage, { sessionId, routes: ["lumen", "sarvam"] })).toMatchObject({ route: "sarvam" });
-    expect(await admit(usage, { sessionId, routes: ["lumen"] })).toMatchObject({ route: "lumen" });
-  });
-
-  test("weights choose the initial route and subsequent requests keep that route", async () => {
+  test("the session ID chooses among weighted routes and keeps its choice", async () => {
     const usage = makeInstance();
     const routes: UpstreamRoute[] = ["lumen", "sarvam", "byok"];
     const options = { routes, upstreamWeights: { lumen: 70, sarvam: 30 } };
-    const sessionId = "ses_0123456789abcdef";
-    const random = spyOn(Math, "random").mockReturnValue(0.7);
-    try {
-      expect(await admit(usage, { ...options, sessionId })).toMatchObject({ route: "sarvam" });
-      random.mockReturnValue(0.69);
-      expect(await admit(usage, { ...options, sessionId })).toMatchObject({ route: "sarvam" });
-      expect(await admit(usage, options)).toMatchObject({ route: "lumen" });
-    } finally {
-      random.mockRestore();
+    for (let i = 0; i < 3; i++) {
+      // 0xb2/0x100 is just under 0.7, 0xb4/0x100 just over.
+      expect(await admit(usage, { ...options, sessionId: "ses_b200000000000000" })).toMatchObject({ route: "lumen" });
+      expect(await admit(usage, { ...options, sessionId: "ses_b400000000000000" })).toMatchObject({ route: "sarvam" });
     }
   });
 

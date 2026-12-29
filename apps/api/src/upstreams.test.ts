@@ -17,7 +17,7 @@ test("GLM-5.3 uses OpenCode Go with a separate public price", () => {
 test("GLM-5.4 uses Lumen only and DeepSeek V4 Flash is removed", () => {
   const model = catalog["glm-5.4"]!;
   expect(model.upstreams).toEqual([{ provider: "lumen" }]);
-  expect(model.limit).toEqual({ context: 1048576, output: 131072 });
+  expect(model.limit).toEqual({ context: 262144, output: 131072 });
   expect(publicCatalog["glm-5.4"]?.cost).toEqual({ input: 1.29, output: 4.18, cache_read: 0.24, cache_write: 1.2 });
   expect(catalog["deepseek-v4-flash"]).toBeUndefined();
 });

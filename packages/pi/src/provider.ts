@@ -1,9 +1,10 @@
 import { setTimeout } from "node:timers/promises";
 import type { ProviderConfig as PiProvider } from "@earendil-works/pi-coding-agent";
+import { staticCatalog } from "./models.generated";
 import { parseUsage, type PublicUsage } from "./usage";
 
 type LoginCallbacks = Pick<Parameters<NonNullable<PiProvider["oauth"]>["login"]>[0], "onAuth" | "onProgress" | "signal">;
-type ApiModel = {
+export type ApiModel = {
   id: string;
   name: string;
   attachment: boolean;
@@ -19,6 +20,30 @@ type Credentials = { access: string; refresh: string; expires: number; apiEndpoi
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object";
 }
+
+function toProviderModel(model: ApiModel) {
+  return {
+    id: model.id,
+    name: model.name,
+    api: "openai-completions" as const,
+    input: model.modalities.input,
+    reasoning: model.reasoning,
+    contextWindow: model.limit.context,
+    maxTokens: model.limit.output,
+    cost: {
+      input: model.cost.input,
+      output: model.cost.output,
+      cacheRead: model.cost.cache_read,
+      cacheWrite: model.cost.cache_write,
+    },
+  };
+}
+
+/**
+ * The catalog bundled with the package, generated from the API's model list. Registered as the
+ * provider's static models so `--model agentfanclub/<id>` resolves before (or without) live discovery.
+ */
+export const staticModels = staticCatalog.map(toProviderModel);
 
 export function createProvider(client: "pi" | "oh-my-pi") {
   const apiURL = new URL(process.env.AGENTFANCLUB_API_URL ?? "https://api.router.agentfan.club");
@@ -97,21 +122,7 @@ export function createProvider(client: "pi" | "oh-my-pi") {
     });
     if (!response.ok) throw new Error("Couldn't load Agent Fan Club models. Check your connection and sign in again with /login.");
     const result = await response.json() as Record<string, ApiModel>;
-    return Object.values(result).map((model) => ({
-      id: model.id,
-      name: model.name,
-      api: "openai-completions" as const,
-      input: model.modalities.input,
-      reasoning: model.reasoning,
-      contextWindow: model.limit.context,
-      maxTokens: model.limit.output,
-      cost: {
-        input: model.cost.input,
-        output: model.cost.output,
-        cacheRead: model.cost.cache_read,
-        cacheWrite: model.cost.cache_write,
-      },
-    }));
+    return Object.values(result).map(toProviderModel);
   }
 
   async function fetchUsage(token: string | undefined, signal?: AbortSignal): Promise<PublicUsage> {

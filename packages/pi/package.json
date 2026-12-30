@@ -1,6 +1,6 @@
 {
   "name": "@agentfanclub/pi",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "description": "Agent Fan Club provider and browser sign-in for Pi and Oh My Pi",
   "type": "module",
   "keywords": [
@@ -16,7 +16,9 @@
     ]
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "sync-models": "node scripts/sync-models.mjs",
+    "prepack": "node scripts/sync-models.mjs",
+    "typecheck": "node scripts/sync-models.mjs --check && tsc --noEmit"
   },
   "publishConfig": {
     "access": "public"

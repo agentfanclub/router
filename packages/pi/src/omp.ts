@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ProviderConfig } from "@oh-my-pi/pi-coding-agent";
-import { createProvider } from "./provider";
+import { createProvider, staticModels } from "./provider";
 import { installUsageUI, type UsageApi } from "./ui";
 
 export default function (pi: ExtensionAPI) {
@@ -9,7 +9,9 @@ export default function (pi: ExtensionAPI) {
     api: "openai-completions",
     authHeader: true,
     oauth,
-    models: [],
+    // Static models keep `--model agentfanclub/<id>` resolvable when discovery returns nothing
+    // (no saved key yet, offline, or print mode). Oh My Pi keeps them alongside the live catalog.
+    models: staticModels,
     fetchDynamicModels: (token) => fetchModels(token),
   } satisfies ProviderConfig);
 

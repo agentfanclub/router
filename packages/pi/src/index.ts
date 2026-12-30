@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, ProviderConfig } from "@earendil-works/pi-coding-agent";
 import { PROVIDER, storedModels, toStoredEntry } from "./catalog";
-import { createProvider } from "./provider";
+import { createProvider, staticModels } from "./provider";
 import { installUsageUI, type UsageApi, type UsageContext } from "./ui";
 
 type Model = ExtensionContext["model"];
@@ -19,12 +19,19 @@ export default function (pi: ExtensionAPI) {
     api: "openai-completions",
     authHeader: true,
     oauth,
-    models: [],
+    // The bundled catalog, so `--model agentfanclub/<id>` resolves even where Pi never refreshes
+    // catalogs (print mode). Refreshes below replace it with the stored or live catalog.
+    models: staticModels,
     async refreshModels(context) {
       const credential = context.credential;
       // Pi runs a cache-only pass before choosing the session's initial model, so restoring the
-      // stored catalog here is what lets a saved Agent Fan Club default resolve at startup.
-      if (!context.allowNetwork) return credential ? storedModels(context.stored, baseUrl) : [];
+      // stored catalog here is what lets a saved Agent Fan Club default resolve at startup. Before
+      // the first live fetch has been stored, the bundled catalog stands in for it.
+      if (!context.allowNetwork) {
+        if (!credential) return [];
+        const stored = storedModels(context.stored, baseUrl);
+        return stored.length > 0 ? stored : staticModels;
+      }
       const token = credential?.type === "oauth" ? oauth.getApiKey(credential) : credential?.key;
       const models = await fetchModels(token, context.signal);
       if (!(await context.publish({ persist: toStoredEntry(models, baseUrl) }))) return models;

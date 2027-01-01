@@ -94,7 +94,24 @@ separately.
 The web worker calls the API through a Cloudflare service binding. Auth
 requests stay on the web origin so session cookies also work during server
 rendering. Sign-in supports Microsoft and email links or codes, restricted
-to Illinois NetID addresses.
+to Illinois NetID addresses and approved guests.
+
+Guests (non-Illinois addresses) can use email sign-in once their address is
+in the `approved_guest_email` D1 table. One command approves a guest and
+writes a 48-hour first sign-in link to a new file (mode 0600), which you
+send them yourself. It refuses Illinois addresses and addresses that already
+have an account, and needs `CLOUDFLARE_ACCOUNT_ID` plus Wrangler credentials
+(`CLOUDFLARE_API_TOKEN` or `wrangler login`) for the Router account:
+
+```sh
+bun build scripts/issue-guest-link.ts --target=node --packages=external --outfile scripts/issue-guest-link.mjs
+node scripts/issue-guest-link.mjs guest@example.com ./guest-link.txt "optional note"
+```
+
+No secret change or redeploy is needed. To revoke a guest, delete their row
+(and their user, if they have one). The older `APPROVED_GUEST_EMAILS` worker
+secret is still honored as a fallback until its addresses are moved into the
+table.
 
 Router API keys are stored as hashes and shown only when created. Personal
 Lumen keys are encrypted with `BYOK_ENCRYPTION_KEY` because the router needs

@@ -22,17 +22,29 @@ export function authDatabase(db: D1Database) {
   });
 }
 
+// Guests are approved by a row in approved_guest_email. The legacy
+// APPROVED_GUEST_EMAILS secret is still honored until its entries are moved
+// into the table.
+export function guestApproval(db: D1Database, legacyEmails?: string) {
+  const legacy = new Set(legacyEmails?.toLowerCase().split(/[\s,]+/).filter(Boolean));
+  return async (email: string) => {
+    if (isIllinoisEmail(email)) return true;
+    const normalized = email.toLowerCase();
+    if (legacy.has(normalized)) return true;
+    return await db.prepare("SELECT 1 FROM approved_guest_email WHERE email = ?").bind(normalized).first() !== null;
+  };
+}
+
 export function createAuth(env: ApiEnv) {
-  const approvedEmails = new Set(env.APPROVED_GUEST_EMAILS?.toLowerCase().split(/[\s,]+/).filter(Boolean));
-  const isApprovedEmail = (email: string) => isIllinoisEmail(email) || approvedEmails.has(email.toLowerCase());
-  const requireApprovedEmail = (email: string) => {
-    if (!isApprovedEmail(email)) {
+  const isApprovedEmail = guestApproval(env.DB, env.APPROVED_GUEST_EMAILS);
+  const requireApprovedEmail = async (email: string) => {
+    if (!await isApprovedEmail(email)) {
       throw new APIError("BAD_REQUEST", { message: "Use your Illinois NetID email." });
     }
   };
   const resend = new Resend(env.RESEND_API_KEY);
   const sendEmail = async (email: string, subject: string, text: string) => {
-    requireApprovedEmail(email);
+    await requireApprovedEmail(email);
     const { error } = await resend.emails.send({
       from: env.RESEND_FROM_EMAIL,
       to: email,
@@ -120,7 +132,7 @@ export function createAuth(env: ApiEnv) {
 
         for (const field of ["email", "newEmail"]) {
           const email = ctx.body?.[field];
-          if (typeof email === "string") requireApprovedEmail(email);
+          if (typeof email === "string") await requireApprovedEmail(email);
         }
       }),
     },
@@ -128,12 +140,12 @@ export function createAuth(env: ApiEnv) {
       user: {
         create: {
           before: async (user) => {
-            requireApprovedEmail(user.email);
+            await requireApprovedEmail(user.email);
           }
         },
         update: {
           before: async (user) => {
-            if (user.email) requireApprovedEmail(user.email);
+            if (user.email) await requireApprovedEmail(user.email);
           }
         },
       },

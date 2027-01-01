@@ -10,10 +10,13 @@ import { authDatabase, isIllinoisEmail, magicLinkTokenStorage } from "../apps/ap
 
 // Build with `bun build scripts/issue-guest-link.ts --target=node --packages=external --outfile scripts/issue-guest-link.mjs`.
 // Run that bundle with Node because Wrangler's remote connection uses Node worker threads.
-const [address, outputPath] = process.argv.slice(2);
+// Approves the address in approved_guest_email (if it isn't already), then writes
+// a 48-hour first sign-in link to the output file. The optional note is stored
+// with the approval, e.g. who asked for it.
+const [address, outputPath, note] = process.argv.slice(2);
 const email = address?.trim().toLowerCase();
 if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || isIllinoisEmail(email) || !outputPath) {
-  throw new Error("Usage: node scripts/issue-guest-link.mjs <approved-guest-email> <new-output-file>");
+  throw new Error("Usage: node scripts/issue-guest-link.mjs <guest-email> <new-output-file> [note]");
 }
 
 const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
@@ -37,6 +40,10 @@ try {
   try {
     const existing = await proxy.env.DB.prepare('SELECT 1 FROM "user" WHERE email = ?').bind(email).first();
     if (existing) throw new Error("This address already has a Router account.");
+
+    await proxy.env.DB.prepare("INSERT INTO approved_guest_email (email, note, added_at) VALUES (?, ?, ?) ON CONFLICT (email) DO NOTHING")
+      .bind(email, note?.trim() || null, Date.now())
+      .run();
 
     const auth = betterAuth({
       baseURL,

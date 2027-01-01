@@ -10,7 +10,8 @@ export interface Secrets {
   // Optional: user-supplied Lumen keys cannot be stored without it.
   BYOK_ENCRYPTION_KEY?: string;
   BETTER_AUTH_SECRET: string;
-  // Exact email addresses approved for guest sign-in, separated by commas or spaces.
+  // Legacy guest allowlist, separated by commas or spaces. New guests go in the
+  // approved_guest_email table; remove this once its entries are moved there.
   APPROVED_GUEST_EMAILS?: string;
   RESEND_API_KEY: string;
   MICROSOFT_CLIENT_ID: string;

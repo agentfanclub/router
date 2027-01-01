@@ -173,3 +173,11 @@ export const verification = sqliteTable("verification", {
   expiresAt: integer("expires_at", { mode: "timestamp_ms" }).notNull(),
   ...timestamps,
 }, (table) => [index("verification_identifier_idx").on(table.identifier)]);
+
+// Non-Illinois addresses allowed to sign in. Emails are stored lowercased.
+// Approve a guest with scripts/issue-guest-link.ts, which also issues their first link.
+export const approvedGuestEmail = sqliteTable("approved_guest_email", {
+  email: text("email").primaryKey(),
+  note: text("note"),
+  addedAt: integer("added_at", { mode: "timestamp_ms" }).notNull().$defaultFn(() => new Date()),
+}, (table) => [check("approved_guest_email_lowercase_check", sql`${table.email} = lower(${table.email})`)]);

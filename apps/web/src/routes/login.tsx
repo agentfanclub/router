@@ -126,6 +126,7 @@ function Login() {
                 <input id="netid" name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} required pattern={isEmail ? undefined : "[a-zA-Z][a-zA-Z0-9]*"} value={identifier} onChange={(event) => setIdentifier(event.target.value)} disabled={busy} aria-describedby={isEmail ? undefined : "email-domain"} className="min-w-0 flex-1 bg-transparent py-2.5 pl-3 text-sm outline-none placeholder:text-neutral-400" placeholder="netid" />
                 {!isEmail && <span id="email-domain" className="pr-3 text-[13px] text-neutral-400">@illinois.edu</span>}
               </div>
+              <p className="-mt-2 text-xs text-neutral-400">Not at Illinois? Enter your full email address. Also don't have an account yet? Contact us on discord for more info.</p>
               <div className="flex justify-end">
                 <Button type="submit" arrow loading={busy}>Continue</Button>
               </div>
